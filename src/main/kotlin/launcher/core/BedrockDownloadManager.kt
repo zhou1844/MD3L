@@ -118,6 +118,9 @@ object BedrockDownloadManager {
     private val _downloadingVersions = MutableStateFlow<Set<String>>(emptySet())
     val downloadingVersions: StateFlow<Set<String>> = _downloadingVersions.asStateFlow()
 
+    private val _pausedVersionKeys = MutableStateFlow<Set<String>>(emptySet())
+    val pausedVersionKeys: StateFlow<Set<String>> = _pausedVersionKeys.asStateFlow()
+
     private val _downloadResults = MutableStateFlow<Map<String, String>>(emptyMap())
     val downloadResults: StateFlow<Map<String, String>> = _downloadResults.asStateFlow()
 
@@ -135,16 +138,19 @@ object BedrockDownloadManager {
 
     fun markDownloading(key: String) {
         closedVersions.remove(key)
+        pausedVersions.remove(key)
+        _pausedVersionKeys.value = _pausedVersionKeys.value - key
         _downloadingVersions.value = _downloadingVersions.value + key
         _downloadResults.value = _downloadResults.value - key
     }
 
     fun markDone(key: String, result: String) {
-        if (key in closedVersions) {
+        if (key in closedVersions || key in pausedVersions) {
             activeJobs.remove(key)
             return
         }
         _downloadingVersions.value = _downloadingVersions.value - key
+        _pausedVersionKeys.value = _pausedVersionKeys.value - key
         _downloadResults.value = _downloadResults.value + (key to result)
         activeJobs.remove(key)
         lastEmitTimeMs.remove(key)
@@ -158,6 +164,7 @@ object BedrockDownloadManager {
     fun cancelDownload(versionKey: String) {
         closedVersions.add(versionKey)
         pausedVersions.remove(versionKey)
+        _pausedVersionKeys.value = _pausedVersionKeys.value - versionKey
         resumableEntries.remove(versionKey)
         resumableWuEntries.remove(versionKey)
         activeJobs[versionKey]?.cancel()
@@ -165,27 +172,31 @@ object BedrockDownloadManager {
         deletePartialDownload(versionKey)
         _downloadingVersions.value = _downloadingVersions.value - versionKey
         _downloadResults.value = _downloadResults.value - versionKey
-        DownloadHub.remove("bedrock_$versionKey")
+        lastEmitProgress.remove(versionKey)
+        DownloadHub.close("bedrock_$versionKey")
         println("[BDM] 取消下载: $versionKey")
     }
 
     fun pauseDownload(versionKey: String) {
+        val lastFrac = lastEmitProgress[versionKey]?.fraction ?: _installProgress.value.fraction
         pausedVersions.add(versionKey)
+        _pausedVersionKeys.value = _pausedVersionKeys.value + versionKey
         activeJobs[versionKey]?.cancel(CancellationException("基岩版下载已暂停"))
         activeJobs.remove(versionKey)
         _downloadingVersions.value = _downloadingVersions.value - versionKey
-        _downloadResults.value = _downloadResults.value + (versionKey to "已暂停")
         DownloadHub.upsert(DownloadHub.HubTask(
             id = "bedrock_$versionKey",
             name = "基岩版 $versionKey",
             type = DownloadHub.TaskType.BedrockVersion,
             status = DownloadHub.TaskStatus.Paused,
-            step = "已暂停，点击右侧继续按钮恢复下载",
-            fraction = _installProgress.value.fraction,
+            step = "已暂停 (${(lastFrac * 100).toInt().coerceIn(0, 99)}%) · 点击继续恢复下载",
+            fraction = lastFrac,
         ))
     }
 
     fun resumeDownload(versionKey: String) {
+        if (versionKey in closedVersions || _downloadingVersions.value.contains(versionKey)) return
+        DownloadHub.prepareTask("bedrock_$versionKey")
         resumableEntries[versionKey]?.let {
             launchDownload(it)
             return
@@ -220,6 +231,8 @@ object BedrockDownloadManager {
         }
         closedVersions.remove(versionKey)
         pausedVersions.remove(versionKey)
+        _pausedVersionKeys.value = _pausedVersionKeys.value - versionKey
+        DownloadHub.prepareTask("bedrock_$versionKey")
         resumableEntries[versionKey] = entry
         markDownloading(versionKey)
         DownloadHub.registerControls(
@@ -257,6 +270,8 @@ object BedrockDownloadManager {
         }
         closedVersions.remove(versionKey)
         pausedVersions.remove(versionKey)
+        _pausedVersionKeys.value = _pausedVersionKeys.value - versionKey
+        DownloadHub.prepareTask("bedrock_$versionKey")
         resumableWuEntries[versionKey] = WuDownloadTask(ver, source, effectiveInstallName)
         markDownloading(versionKey)
         DownloadHub.registerControls(
@@ -328,8 +343,10 @@ object BedrockDownloadManager {
                     dest = targetFile,
                     expectedSize = fileSize,
                     expectedMd5 = ver.md5.takeIf { it.isNotBlank() },
+                    preservePartOnCancel = true,
+                    isExternalCancelled = { versionKey in pausedVersions || versionKey in closedVersions },
                 ) { downloaded, total, speedBps ->
-                    val frac = if (total > 0) (downloaded.toFloat() / total).coerceIn(0f, 0.95f) else 0.05f
+                    val frac = if (total > 0) (downloaded.toFloat() / total).coerceIn(0f, 1f) * 0.65f else 0.05f
                     val mb = downloaded / (1024.0 * 1024.0)
                     val totalMb = if (total > 0) " / ${"%.0f".format(total / (1024.0 * 1024.0))} MB" else ""
                     val speed = "${"%.1f".format(speedBps / (1024.0 * 1024.0))} MB/s"
@@ -574,9 +591,9 @@ object BedrockDownloadManager {
         // 纯 Kotlin XVD 解码器（针对 .msixvc GDK 格式）
         if (file.extension.lowercase() == "msixvc") {
             println("[BDM-GDK] 使用纯 Kotlin XVD 解码器...")
-            emit(versionKey, "installing", "正在 XVD 解码解压...", 0.55f)
+            emit(versionKey, "installing", "正在 XVD 解码解压...", 0.66f)
             val xvdProgress = GdkXvdExtractor.ExtractProgress { cur, total, name ->
-                val fraction = 0.30f + (cur.toFloat() / total.coerceAtLeast(1)) * 0.25f
+                val fraction = 0.66f + (cur.toFloat() / total.coerceAtLeast(1)) * 0.29f
                 emit(versionKey, "installing",
                     "正在解压 ($cur/$total) $name", fraction)
             }
@@ -590,10 +607,10 @@ object BedrockDownloadManager {
             println("[BDM-GDK] XVD 解码器解压成功")
         } else {
             // 非 msixvc 走标准 Bundle 解压
-            emit(versionKey, "installing", "正在解压...", 0.55f)
+            emit(versionKey, "installing", "正在解压...", 0.66f)
             try {
                 BedrockLaunchEngine().extractAppxBundle(file.absolutePath, versionDir, "x64") { cur, total, name ->
-                    val fraction = 0.30f + (cur.toFloat() / total.coerceAtLeast(1)) * 0.25f
+                    val fraction = 0.66f + (cur.toFloat() / total.coerceAtLeast(1)) * 0.29f
                     emit(versionKey, "installing",
                         "正在解压 ($cur/$total) $name", fraction)
                 }
@@ -1179,7 +1196,7 @@ object BedrockDownloadManager {
     }
 
     private fun emit(versionKey: String, phase: String, message: String, fraction: Float) {
-        if (versionKey in closedVersions) return
+        if (versionKey in closedVersions || versionKey in pausedVersions) return
         val normalizedFraction = fraction.coerceIn(0f, 1f)
         val current = InstallProgress(phase, message, normalizedFraction, versionKey)
         val now = System.currentTimeMillis()

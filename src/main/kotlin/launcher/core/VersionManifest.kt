@@ -26,14 +26,8 @@ object VersionManifest {
     private const val MOJANG_MANIFEST = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
     private const val BMCLAPI_MANIFEST = "https://bmclapi2.bangbang93.com/mc/game/version_manifest_v2.json"
 
-    // 根据镜像源设置排列获取顺序 
-    private fun getManifestUrls(): List<String> {
-        return if (DownloadManager.activeMirror == "official") {
-            listOf(MOJANG_MANIFEST, BMCLAPI_MANIFEST)
-        } else {
-            listOf(BMCLAPI_MANIFEST, MOJANG_MANIFEST)
-        }
-    }
+    // 根据镜像源设置排列获取顺序（参照 HMCL DownloadProvider）
+    private fun getManifestUrls(): List<String> = DownloadManager.downloadProvider.getVersionListURLs()
 
     private val client = HttpClient(CIO) {
         engine { requestTimeout = 30_000 }
@@ -106,21 +100,24 @@ object VersionManifest {
         emptyList()
     }
 
-    // 通用 HTTP GET：先 Ktor，失败走 curl.exe（解决 JVM SSL 问题） 
+    // 通用 HTTP GET：优先走 DownloadManager（带系统代理 + 多源回退），失败走 curl.exe
     private fun httpGet(url: String): String {
-        // Ktor
-        try {
-            val proc = ProcessBuilder(
-                "curl.exe", "-sL", "--connect-timeout", "15", "--max-time", "60", url
-            ).redirectErrorStream(true).start()
-            val text = proc.inputStream.bufferedReader().readText()
-            val ok = proc.waitFor(65, java.util.concurrent.TimeUnit.SECONDS)
-            if (ok && proc.exitValue() == 0 && text.isNotBlank()) return text
-        } catch (_: Exception) {}
+        runCatching { return DownloadManager.httpGetText(url, timeoutSec = 20) }
 
-        // fallback Ktor (blocking)
+        val candidates = DownloadManager.downloadProvider.injectURLWithCandidates(url)
+        for (candidate in candidates) {
+            try {
+                val proc = ProcessBuilder(
+                    "curl.exe", "-sL", "--connect-timeout", "15", "--max-time", "60", candidate
+                ).redirectErrorStream(true).start()
+                val text = proc.inputStream.bufferedReader().readText()
+                val ok = proc.waitFor(65, java.util.concurrent.TimeUnit.SECONDS)
+                if (ok && proc.exitValue() == 0 && text.isNotBlank()) return text
+            } catch (_: Exception) {}
+        }
+
         val resp = kotlinx.coroutines.runBlocking {
-            client.get(url) { header("User-Agent", "MD3L/1.1") }.bodyAsText()
+            client.get(url) { header("User-Agent", "MD3L/1.4.5") }.bodyAsText()
         }
         if (resp.isNotBlank()) return resp
 
@@ -135,7 +132,8 @@ object VersionManifest {
             RemoteVersion(
                 id = obj["id"]?.jsonPrimitive?.contentOrNull ?: "",
                 type = obj["type"]?.jsonPrimitive?.contentOrNull ?: "release",
-                url = DownloadManager.mirrorUrl(obj["url"]?.jsonPrimitive?.contentOrNull ?: ""),
+                // 保留原始 Mojang URL，由 DownloadProvider 按优先级生成 [镜像, 官方] 多候选回退
+                url = obj["url"]?.jsonPrimitive?.contentOrNull ?: "",
                 releaseTime = obj["releaseTime"]?.jsonPrimitive?.contentOrNull ?: "",
             )
         }
@@ -154,7 +152,8 @@ object VersionManifest {
         version: RemoteVersion,
         minecraftDir: String,
         customName: String? = null,
-        maxThreads: Int = 64,
+        maxThreads: Int = DownloadManager.DEFAULT_CONCURRENCY,
+        isPausedCheck: () -> Boolean = { false },
         onProgress: (String, Float) -> Unit = { _, _ -> },
     ): Boolean = withContext(Dispatchers.IO) {
         val versionId = customName?.ifBlank { null } ?: version.id
@@ -165,72 +164,72 @@ object VersionManifest {
         try {
             versionDir.mkdirs()
 
-            // Step 1: 下载 version JSON（curl 优先，解决 JVM SSL 问题）
-            onProgress("步骤 1/6：下载版本 JSON", 0.05f)
-            val vJsonText = httpGet(version.url)
+            // Step 1: 下载或复用 version JSON
+            onProgress("步骤 1/5：获取版本元数据", 0.02f)
+            val versionJsonFile = File(versionDir, "$versionId.json")
+            val rawJsonFile = File(versionDir, ".$versionId.raw.json")
+            val vJsonText = if (rawJsonFile.isFile && rawJsonFile.length() > 100L) {
+                rawJsonFile.readText(Charsets.UTF_8)
+            } else {
+                httpGet(version.url).also { rawJsonFile.writeText(it, Charsets.UTF_8) }
+            }
 
             // 如果自定义名称，需要修改 JSON 中的 id
             val finalJsonText = if (customName != null && customName != version.id) {
                 val parsed = json.parseToJsonElement(vJsonText).jsonObject.toMutableMap()
                 parsed["id"] = JsonPrimitive(versionId)
-                // 加上 inheritsFrom 指向原始版本（如果没有的话）
                 JsonObject(parsed).toString()
             } else {
                 vJsonText
             }
-            File(versionDir, "$versionId.json").writeText(finalJsonText, Charsets.UTF_8)
+            versionJsonFile.writeText(finalJsonText, Charsets.UTF_8)
 
             val root = json.parseToJsonElement(vJsonText).jsonObject
             val tasks = mutableListOf<DownloadTask>()
             val librariesDir = File(minecraftDir, "libraries")
 
-            // Step 2: client.jar
+            // Step 2: client.jar（保留原始 Mojang URL，由 DownloadProvider 生成 [BMCLAPI, Mojang] 候选链）
             val clientDl = root["downloads"]?.jsonObject?.get("client")?.jsonObject
             if (clientDl != null) {
-                val url = DownloadManager.mirrorUrl(clientDl["url"]!!.jsonPrimitive.content)
+                val rawUrl = clientDl["url"]!!.jsonPrimitive.content
                 val sha1 = clientDl["sha1"]?.jsonPrimitive?.contentOrNull
                 val size = clientDl["size"]?.jsonPrimitive?.longOrNull ?: -1L
                 val dest = File(versionDir, "$versionId.jar")
                 if (!dest.exists() || (sha1 != null && !verifyFile(dest, sha1))) {
-                    tasks.add(DownloadTask(url, dest, sha1, size))
+                    tasks.add(DownloadTask(rawUrl, dest, sha1, size))
                 }
             }
 
             // Step 3: 所有 libraries
             root["libraries"]?.jsonArray?.forEach { libEl ->
                 val lib = libEl.jsonObject
-
-                // 检查 rules
                 if (!isLibraryAllowed(lib)) return@forEach
 
                 val downloads = lib["downloads"]?.jsonObject
-
-                // artifact (主 jar)
                 val artifact = downloads?.get("artifact")?.jsonObject
                 if (artifact != null) {
                     val path = artifact["path"]!!.jsonPrimitive.content
-                    val url = DownloadManager.mirrorUrl(artifact["url"]!!.jsonPrimitive.content)
+                    val rawUrl = artifact["url"]!!.jsonPrimitive.content
                     val sha1 = artifact["sha1"]?.jsonPrimitive?.contentOrNull
                     val size = artifact["size"]?.jsonPrimitive?.longOrNull ?: -1L
                     val dest = File(librariesDir, path)
                     if (!dest.exists() || (sha1 != null && !verifyFile(dest, sha1))) {
-                        tasks.add(DownloadTask(url, dest, sha1, size))
+                        tasks.add(DownloadTask(rawUrl, dest, sha1, size))
                     }
                 }
 
-                // natives classifiers
                 val classifiers = downloads?.get("classifiers")?.jsonObject
                 val nativesKey = getNativesKey(lib)
                 if (classifiers != null && nativesKey != null) {
                     val nativeObj = classifiers[nativesKey]?.jsonObject
                     if (nativeObj != null) {
                         val path = nativeObj["path"]!!.jsonPrimitive.content
-                        val url = DownloadManager.mirrorUrl(nativeObj["url"]!!.jsonPrimitive.content)
+                        val rawUrl = nativeObj["url"]!!.jsonPrimitive.content
                         val sha1 = nativeObj["sha1"]?.jsonPrimitive?.contentOrNull
                         val size = nativeObj["size"]?.jsonPrimitive?.longOrNull ?: -1L
                         val dest = File(librariesDir, path)
                         if (!dest.exists() || (sha1 != null && !verifyFile(dest, sha1))) {
-                            tasks.add(DownloadTask(url, dest, sha1, size))
+                            tasks.add(DownloadTask(rawUrl, dest, sha1, size))
                         }
                     }
                 }
@@ -241,7 +240,7 @@ object VersionManifest {
             var assetIndexId: String? = null
             if (assetIndex != null) {
                 assetIndexId = assetIndex["id"]!!.jsonPrimitive.content
-                val indexUrl = DownloadManager.mirrorUrl(assetIndex["url"]!!.jsonPrimitive.content)
+                val indexUrl = assetIndex["url"]!!.jsonPrimitive.content
                 val sha1 = assetIndex["sha1"]?.jsonPrimitive?.contentOrNull
                 val size = assetIndex["size"]?.jsonPrimitive?.longOrNull ?: -1L
                 val indexFile = File(minecraftDir, "assets/indexes/$assetIndexId.json")
@@ -250,47 +249,57 @@ object VersionManifest {
                 }
             }
 
-            // 先下载 libraries + client jar + asset index
+            // 下载 client jar + libraries + asset index（占 0.05 -> 0.48）
             if (tasks.isNotEmpty()) {
-                onProgress("步骤 2/6：下载客户端与库文件（共 ${tasks.size} 个）", 0.15f)
+                onProgress("步骤 2/5：下载客户端与库文件 (${tasks.size} 个)", 0.05f)
                 kotlinx.coroutines.coroutineScope {
                     val dlJob = launch {
                         DownloadManager.downloadAll(tasks, maxConcurrency = maxThreads)
                     }
-                    waitForDownloadCompleteWithProgress(dlJob, 0.15f, 0.55f, onProgress)
+                    waitForDownloadCompleteWithProgress(dlJob, 0.05f, 0.48f, onProgress)
                 }
+            } else {
+                onProgress("步骤 2/5：核心库文件已就绪", 0.48f)
             }
 
-            // Step 5: 下载 asset objects
+            // Step 5: 下载 asset objects（占 0.48 -> 0.95）
             if (assetIndexId != null) {
                 val indexFile = File(minecraftDir, "assets/indexes/$assetIndexId.json")
                 if (indexFile.exists()) {
                     val assetTasks = parseAssetObjects(indexFile, minecraftDir)
                     if (assetTasks.isNotEmpty()) {
-                        onProgress("步骤 4/6：下载资源文件（共 ${assetTasks.size} 个）", 0.6f)
+                        onProgress("步骤 3/5：下载资源文件 (${assetTasks.size} 个)", 0.48f)
                         kotlinx.coroutines.coroutineScope {
                             val dlJob = launch {
                                 DownloadManager.downloadAll(assetTasks, maxConcurrency = maxThreads)
                             }
-                            waitForDownloadCompleteWithProgress(dlJob, 0.6f, 0.95f, onProgress)
+                            waitForDownloadCompleteWithProgress(dlJob, 0.48f, 0.95f, onProgress)
                         }
+                    } else {
+                        onProgress("步骤 3/5：资源文件已完整", 0.95f)
                     }
                 }
             }
 
             // Step 6: 解压 natives
-            onProgress("步骤 5/6：解压 natives", 0.97f)
+            onProgress("步骤 4/5：解压 Natives 本地库", 0.96f)
             extractNatives(root, minecraftDir, versionDir)
-            onProgress("步骤 6/6：原版安装完成", 1f)
+            runCatching { rawJsonFile.delete() }
+            onProgress("步骤 5/5：原版安装完成", 1f)
 
             true
         } catch (e: CancellationException) {
-            cleanupPartialVersion(versionDir, versionId, hadVersionDir, hadVersionJson, hadVersionJar)
+            if (!isPausedCheck()) {
+                cleanupPartialVersion(versionDir, versionId, hadVersionDir, hadVersionJson, hadVersionJar)
+            }
             throw e
         } catch (e: Exception) {
             e.printStackTrace()
-            cleanupPartialVersion(versionDir, versionId, hadVersionDir, hadVersionJson, hadVersionJar)
-            false
+            // 仅在完全全新安装失败且无 jar 时清理空目录，保留 libraries/assets 供下次断点继续
+            if (!hadVersionDir && !File(versionDir, "$versionId.jar").exists()) {
+                cleanupPartialVersion(versionDir, versionId, hadVersionDir, hadVersionJson, hadVersionJar)
+            }
+            throw e
         }
     }
 
@@ -324,10 +333,11 @@ object VersionManifest {
             val hash = obj["hash"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
             val size = obj["size"]?.jsonPrimitive?.longOrNull ?: -1L
             val prefix = hash.substring(0, 2)
-            val url = "${DownloadManager.mirrorUrl("https://resources.download.minecraft.net")}/$prefix/$hash"
+            // 保留原始 Mojang URL，由 AutoDownloadProvider 生成 [BMCLAPI, Mojang] 候选链
+            val rawUrl = "https://resources.download.minecraft.net/$prefix/$hash"
             val dest = File(minecraftDir, "assets/objects/$prefix/$hash")
             if (dest.exists() && dest.length() == size) null
-            else DownloadTask(url, dest, hash, size)
+            else DownloadTask(rawUrl, dest, hash, size)
         }
     }
 
@@ -438,12 +448,14 @@ object VersionManifest {
         while (dlJob.isActive) {
             val prog = DownloadManager.progress.value
             if (prog.totalFiles > 0) {
-                val frac = prog.fraction.coerceIn(0f, 1f)
+                val fileFrac = prog.completedFiles.toFloat() / prog.totalFiles.toFloat()
+                val byteFrac = if (prog.totalBytes > 0L) prog.downloadedBytes.toFloat() / prog.totalBytes.toFloat() else fileFrac
+                val frac = (if (prog.totalBytes > 0L) maxOf(byteFrac, fileFrac * 0.5f) else fileFrac).coerceIn(0f, 1f)
                 val mapped = (from + (to - from) * frac).coerceIn(from, to)
                 val pct = (frac * 100).toInt().coerceIn(0, 100)
-                val file = prog.currentFile.ifBlank { "准备中" }.takeLast(48)
+                val file = prog.currentFile.ifBlank { "准备中" }.takeLast(40)
                 onProgress(
-                    "下载 ${prog.completedFiles}/${prog.totalFiles}（$pct%）· ${prog.speedMbps} · $file",
+                    "下载中 ${prog.completedFiles}/${prog.totalFiles} ($pct%) · ${prog.speedMbps} · $file",
                     mapped,
                 )
 
@@ -455,13 +467,13 @@ object VersionManifest {
                     lastAdvanceAt = now
                 } else {
                     val stagnantMs = now - lastAdvanceAt
-                    if (stagnantMs > 45_000L) {
-                        dlJob.cancel(CancellationException("下载长时间无进展，已自动中断重试"))
+                    if (stagnantMs > 60_000L) {
+                        dlJob.cancel(CancellationException("下载长时间无进展，已自动中断"))
                         throw RuntimeException("下载长时间无进展（${stagnantMs / 1000}s）: $file")
                     }
                 }
             }
-            delay(200)
+            delay(150)
         }
         dlJob.join() // 确保任何异常都会在这里抛出，或正常结束
     }

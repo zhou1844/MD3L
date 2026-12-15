@@ -499,13 +499,18 @@ fun SettingsScreen() {
                             }
                             Spacer(Modifier.height(12.dp))
 
-                            // 下载设置
+                            // 下载设置（参照 HMCL：支持 BMCLAPI 优先+官方兜底 / 官方源优先+BMCLAPI 兜底）
                             var mirrorExpanded by remember { mutableStateOf(false) }
-                            // 彻底只允许镜像源：已移除 Mojang 官方源选项。
                             val mirrorOptions = if (isEn)
-                                listOf("bmclapi" to "BMCLAPI Mirror (China)")
+                                listOf(
+                                    "bmclapi" to "BMCLAPI Priority + Mojang Fallback (Recommended)",
+                                    "official" to "Mojang Official + BMCLAPI Fallback",
+                                )
                             else
-                                listOf("bmclapi" to "BMCLAPI 镜像 (推荐国内)")
+                                listOf(
+                                    "bmclapi" to "BMCLAPI 优先 + 官方兜底 (推荐国内)",
+                                    "official" to "官方源优先 + BMCLAPI 兜底",
+                                )
                             SettingsSection(if (isEn) "Download" else "下载设置", Icons.Filled.CloudDownload) {
                                 Text(if (isEn) "Concurrent threads: ${settings.maxDownloadThreads}" else "并发线程: ${settings.maxDownloadThreads}", style = MaterialTheme.typography.bodyMedium)
                                 Spacer(Modifier.height(8.dp))
@@ -518,8 +523,8 @@ fun SettingsScreen() {
                                 Spacer(Modifier.height(12.dp))
                                 ExposedDropdownMenuBox(expanded = mirrorExpanded, onExpandedChange = { mirrorExpanded = it }) {
                                     OutlinedTextField(
-                                        value = mirrorOptions.firstOrNull { it.first == settings.downloadMirror }?.second ?: "BMCLAPI 镜像",
-                                        onValueChange = {}, readOnly = true, label = { Text("镜像源") },
+                                        value = mirrorOptions.firstOrNull { it.first == settings.downloadMirror }?.second ?: mirrorOptions.first().second,
+                                        onValueChange = {}, readOnly = true, label = { Text(if (isEn) "Download Source" else "下载源策略") },
                                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(mirrorExpanded) },
                                         singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().menuAnchor(),
                                     )
@@ -534,7 +539,12 @@ fun SettingsScreen() {
                                     }
                                 }
                                 Spacer(Modifier.height(4.dp))
-                                Text(if (isEn) "All downloads go through BMCLAPI mirror only" else "所有下载均只走 BMCLAPI 镜像源，已禁用官方源。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    if (isEn) "Automatically falls back to secondary source if primary fails or resets"
+                                    else "参考 HMCL 自动多源策略：主源超时或连接重置时自动无缝切换备用源",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                             Spacer(Modifier.height(12.dp))
 

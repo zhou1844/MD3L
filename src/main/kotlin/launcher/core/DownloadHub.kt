@@ -24,6 +24,7 @@ object DownloadHub {
         val step: String = "",
         val fraction: Float = 0f,
         val error: String = "",
+        val targetVersionId: String = "",
     )
 
     private val _tasks = MutableStateFlow<List<HubTask>>(emptyList())

@@ -336,6 +336,8 @@ object WUDownloadClient {
         dest: File,
         @Suppress("UNUSED_PARAMETER") expectedSize: Long = -1L,
         expectedMd5: String? = null,
+        preservePartOnCancel: Boolean = true,
+        isExternalCancelled: () -> Boolean = { false },
         onProgress: (downloaded: Long, total: Long, speedBps: Long) -> Unit,
     ): Boolean = withContext(Dispatchers.IO) {
         try {
@@ -349,7 +351,8 @@ object WUDownloadClient {
                     userAgent = "Windows-Update-Agent/10.0",
                 ),
                 expectedMd5 = expectedMd5,
-                isCancelled = { !coroutineContext[kotlinx.coroutines.Job]!!.isActive },
+                preservePartOnCancel = preservePartOnCancel,
+                isCancelled = { !coroutineContext[kotlinx.coroutines.Job]!!.isActive || isExternalCancelled() },
                 onProgress = { prog ->
                     onProgress(prog.downloadedBytes, prog.totalBytes, prog.speedBytesPerSec)
                 },
@@ -358,6 +361,7 @@ object WUDownloadClient {
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (isExternalCancelled()) throw kotlinx.coroutines.CancellationException("下载已暂停或取消")
             println("[GDK-DL] 下载失败: ${e.message}")
             false
         }

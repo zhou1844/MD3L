@@ -39,7 +39,98 @@ object LoaderInstaller {
     private val _progress = MutableStateFlow(LoaderInstallProgress())
     val progress: StateFlow<LoaderInstallProgress> = _progress.asStateFlow()
 
+    private val hubSuppressedDepth = java.util.concurrent.atomic.AtomicInteger(0)
+
+    internal fun beginOrchestratedSession() {
+        hubSuppressedDepth.incrementAndGet()
+    }
+
+    internal fun endOrchestratedSession() {
+        hubSuppressedDepth.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
+    }
+
+    internal fun resetProgress() {
+        _progress.value = LoaderInstallProgress()
+    }
+
+    private fun formatMb(bytes: Long): String = "%.1f".format(bytes / 1_048_576.0)
+
+    private fun formatSpeed(bytesPerSec: Long): String {
+        val mbps = bytesPerSec / 1_048_576.0
+        return if (mbps >= 1.0) "${"%.1f".format(mbps)} MB/s" else "${(bytesPerSec / 1024L).coerceAtLeast(0L)} KB/s"
+    }
+
+    private suspend fun downloadWithProgress(
+        loaderName: String,
+        label: String,
+        urls: List<String>,
+        dest: File,
+        startFrac: Float,
+        endFrac: Float,
+        sha1: String? = null,
+        validate: (File) -> Boolean = { it.isFile && it.length() > 0L },
+    ): Boolean = withContext(Dispatchers.IO) {
+        val distinct = urls.filter { it.isNotBlank() }.distinct()
+        if (distinct.isEmpty()) return@withContext false
+        currentCoroutineContext().ensureActive()
+
+        val lastEmitAt = java.util.concurrent.atomic.AtomicLong(0L)
+        emit(loaderName, "正在准备下载 $label…", startFrac)
+
+        val ok = runCatching {
+            val task = DownloadTask(
+                url = distinct.first(),
+                urls = distinct,
+                dest = dest,
+                sha1 = sha1,
+            )
+            DownloadManager.downloadSingle(task) { downloaded, total, speed ->
+                val now = System.currentTimeMillis()
+                val prev = lastEmitAt.get()
+                if (now - prev >= 120L && lastEmitAt.compareAndSet(prev, now)) {
+                    val subRatio = if (total > 0L) {
+                        (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        // 未知总大小时按 8MB 参考渐近递增，避免百分比完全不动
+                        (1f - 1f / (1f + downloaded / (4f * 1_048_576f))).coerceIn(0f, 0.92f)
+                    }
+                    val frac = startFrac + (endFrac - startFrac) * subRatio
+                    val sizeText = if (total > 0L) {
+                        "${formatMb(downloaded)}/${formatMb(total)} MB"
+                    } else {
+                        "${formatMb(downloaded)} MB"
+                    }
+                    emit(loaderName, "正在下载 $label · $sizeText (${formatSpeed(speed)})", frac)
+                }
+            }
+        }.getOrElse { e ->
+            if (e is CancellationException) throw e
+            false
+        }
+
+        if (ok && validate(dest)) {
+            emit(loaderName, "$label 下载完成", endFrac)
+            return@withContext true
+        }
+
+        // HttpClient 失败时回退传统下载（仅在未取消时尝试）
+        for (url in distinct) {
+            currentCoroutineContext().ensureActive()
+            dest.delete()
+            if (downloadFile(url, dest) && validate(dest)) {
+                emit(loaderName, "$label 下载完成", endFrac)
+                return@withContext true
+            }
+        }
+        false
+    }
+
     private fun emit(loader: String, step: String, fraction: Float) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        _progress.value = LoaderInstallProgress(
+            isRunning = true, loaderName = loader, step = step, fraction = clamped
+        )
+        if (hubSuppressedDepth.get() > 0) return
         DownloadHub.registerControls(
             id = "loader_$loader",
             onPause = {
@@ -50,7 +141,7 @@ object LoaderInstaller {
                     type = DownloadHub.TaskType.LoaderInstall,
                     status = DownloadHub.TaskStatus.Paused,
                     step = "已暂停，可重新点击安装继续",
-                    fraction = fraction,
+                    fraction = clamped,
                 ))
             },
             onClose = {
@@ -58,19 +149,17 @@ object LoaderInstaller {
                 DownloadHub.remove("loader_$loader")
             },
         )
-        _progress.value = LoaderInstallProgress(
-            isRunning = true, loaderName = loader, step = step, fraction = fraction
-        )
         DownloadHub.upsert(DownloadHub.HubTask(
             id = "loader_$loader", name = "$loader 安装",
             type = DownloadHub.TaskType.LoaderInstall,
-            status = DownloadHub.TaskStatus.Running, step = step, fraction = fraction,
+            status = DownloadHub.TaskStatus.Running, step = step, fraction = clamped,
         ))
     }
     private fun emitDone(loader: String, msg: String) {
         _progress.value = LoaderInstallProgress(
             isRunning = false, loaderName = loader, step = msg, fraction = 1f, done = true
         )
+        if (hubSuppressedDepth.get() > 0) return
         DownloadHub.upsert(DownloadHub.HubTask(
             id = "loader_$loader", name = "$loader 安装",
             type = DownloadHub.TaskType.LoaderInstall,
@@ -81,6 +170,7 @@ object LoaderInstaller {
         _progress.value = LoaderInstallProgress(
             isRunning = false, loaderName = loader, step = msg, fraction = 0f, error = msg
         )
+        if (hubSuppressedDepth.get() > 0) return
         DownloadHub.upsert(DownloadHub.HubTask(
             id = "loader_$loader", name = "$loader 安装",
             type = DownloadHub.TaskType.LoaderInstall,
@@ -362,6 +452,8 @@ object LoaderInstaller {
         onError: (String) -> Unit = {},
     ) {
         val taskId = "loader_$loaderType"
+        DownloadHub.prepareTask(taskId)
+        resetProgress()
         val job = globalScope.launch {
             try {
                 val versionId = when (loaderType) {
@@ -404,10 +496,9 @@ object LoaderInstaller {
         val versionDir = File(minecraftDir, "versions/$versionId")
         versionDir.mkdirs()
 
-        val urls = listOf(
-            "https://bmclapi2.bangbang93.com/fabric-meta/v2/versions/loader/$mcVersion/$loaderVersion/profile/json",
-            "https://meta.fabricmc.net/v2/versions/loader/$mcVersion/$loaderVersion/profile/json",
-        )
+        val urls = DownloadManager.downloadProvider
+            .injectURLWithCandidates("https://meta.fabricmc.net/v2/versions/loader/$mcVersion/$loaderVersion/profile/json")
+            .distinct()
         var profileText = ""
         for (url in urls) {
             try {
@@ -439,13 +530,13 @@ object LoaderInstaller {
             if (dest.exists() && dest.length() > 0 && (sha1 == null || verifyFile(dest, sha1))) continue
 
             val rawUrl = "${libUrl.trimEnd('/')}/$path"
-            val candidates = mutableListOf<String>()
+            val candidates = linkedSetOf<String>()
+            candidates.addAll(DownloadManager.downloadProvider.injectURLWithCandidates(rawUrl))
+            candidates.addAll(DownloadManager.downloadProvider.injectURLWithCandidates("https://maven.fabricmc.net/$path"))
             candidates.add("https://bmclapi2.bangbang93.com/maven/$path")
-            candidates.add(rawUrl)
-            candidates.add("https://maven.fabricmc.net/$path")
             candidates.add("https://libraries.minecraft.net/$path")
             candidates.add("https://repo1.maven.org/maven2/$path")
-            artifacts.add(ArtifactDownloadCandidate(dest, sha1, candidates, path))
+            artifacts.add(ArtifactDownloadCandidate(dest, sha1, candidates.toMutableList(), path))
         }
 
         if (artifacts.isNotEmpty()) {
@@ -467,15 +558,19 @@ object LoaderInstaller {
         baseVersionId: String = mcVersion,
         javaPath: String,
     ): String = withContext(Dispatchers.IO) {
-        emit("Forge", "正在下载 Forge 安装器...", 0.05f)
+        emit("Forge", "正在准备下载 Forge 安装器...", 0.04f)
         val mavenPath = "net/minecraftforge/forge/$mcVersion-$loaderVersion/forge-$mcVersion-$loaderVersion-installer.jar"
+        val preferOfficial = DownloadManager.activeMirror.equals("official", ignoreCase = true)
         val installerUrls = buildList {
-            if (forgeBuild > 0) {
+            if (!preferOfficial && forgeBuild > 0) {
                 add("https://bmclapi2.bangbang93.com/forge/download/$forgeBuild")
             }
+            add("https://maven.minecraftforge.net/$mavenPath")
             add("https://bmclapi2.bangbang93.com/maven/$mavenPath")
             add("https://mirrors.cernet.edu.cn/bmclapi/$mavenPath")
-            add("https://maven.minecraftforge.net/$mavenPath")
+            if (preferOfficial && forgeBuild > 0) {
+                add("https://bmclapi2.bangbang93.com/forge/download/$forgeBuild")
+            }
         }
         val cacheDir = File(minecraftDir, "cache")
         cacheDir.mkdirs()
@@ -491,20 +586,23 @@ object LoaderInstaller {
         }
 
         if (!isValidInstallerJar(installerFile)) {
-            var ok = false
-            installerUrls.forEach { installerUrl ->
-                if (ok) return@forEach
-                installerFile.delete()
-                println("[LoaderInstaller] 下载 Forge installer: $installerUrl")
-                ok = downloadFile(installerUrl, installerFile) && isValidInstallerJar(installerFile)
-            }
+            installerFile.delete()
+            val ok = downloadWithProgress(
+                loaderName = "Forge",
+                label = "Forge 安装器",
+                urls = installerUrls,
+                dest = installerFile,
+                startFrac = 0.04f,
+                endFrac = 0.16f,
+                validate = ::isValidInstallerJar,
+            )
             if (!ok) throw RuntimeException("Forge installer 下载失败")
         }
 
         if (!isValidInstallerJar(installerFile)) {
             throw RuntimeException("Forge installer 文件已损坏，请重试导入")
         }
-        emit("Forge", "正在解析安装器...", 0.15f)
+        emit("Forge", "正在解析安装器...", 0.17f)
 
         val zip = runCatching { java.util.zip.ZipFile(installerFile) }
             .getOrElse { throw RuntimeException("Forge installer 无法解析，可能文件损坏: ${installerFile.absolutePath}") }
@@ -665,24 +763,24 @@ object LoaderInstaller {
         val tempDir = File(minecraftDir, "cache/forge_temp")
         tempDir.mkdirs()
 
-        val dataDownloads = mutableListOf<DownloadTask>()
+        val dataCandidates = mutableListOf<ArtifactDownloadCandidate>()
         val dataDestinations = mutableMapOf<String, String>()
         for ((key, valEl) in dataMap) {
             val clientVal = valEl.jsonObject["client"]?.jsonPrimitive?.contentOrNull ?: continue
             if (clientVal.startsWith("http")) {
-                val url = DownloadManager.mirrorUrl(clientVal)
-                val fileName = url.substringAfterLast("/").substringBefore("?")
-                val hash = java.security.MessageDigest.getInstance("MD5").digest(url.toByteArray()).joinToString("") { "%02x".format(it) }.take(8)
+                val fileName = clientVal.substringAfterLast("/").substringBefore("?")
+                val hash = java.security.MessageDigest.getInstance("MD5").digest(clientVal.toByteArray()).joinToString("") { "%02x".format(it) }.take(8)
                 val dest = File(minecraftDir, "cache/forge_data/${key}_${hash}_$fileName")
                 dataDestinations[key] = dest.absolutePath
                 if (!dest.exists() || dest.length() == 0L) {
-                    dataDownloads.add(DownloadTask(url, dest))
+                    val candidates = DownloadManager.downloadProvider.injectURLWithCandidates(clientVal).toMutableList()
+                    dataCandidates.add(ArtifactDownloadCandidate(dest = dest, sha1 = null, urls = candidates, label = fileName.ifBlank { key }))
                 }
             }
         }
-        if (dataDownloads.isNotEmpty()) {
-            emit(loaderName, "正在预下载处理器数据文件...", 0.65f)
-            DownloadManager.downloadAllIsolated(dataDownloads, maxConcurrency = 64)
+        if (dataCandidates.isNotEmpty()) {
+            emit(loaderName, "正在预下载处理器数据文件 (${dataCandidates.size} 个)…", 0.65f)
+            ensureArtifactsDownloaded(loaderName, dataCandidates, 0.65f, 0.69f)
         }
 
         for ((key, valEl) in dataMap) {
@@ -768,8 +866,9 @@ object LoaderInstaller {
                 val mappingsVersion = options["version"].orEmpty().ifBlank { mcVersion }
                 val outputPath = options["output"].orEmpty()
                 if (outputPath.isNotBlank()) {
-                    emit(loaderName, "处理器 $idx/${processors.size}: 下载 Mojang 映射", 0.7f + 0.25f * idx / processors.size)
-                    downloadClientMappings(mappingsVersion, File(outputPath))
+                    val mapBaseFrac = 0.7f + 0.25f * idx / processors.size
+                    emit(loaderName, "处理器 $idx/${processors.size}: 下载 Mojang 映射", mapBaseFrac)
+                    downloadClientMappings(mappingsVersion, File(outputPath), loaderName, mapBaseFrac)
                     continue
                 }
             }
@@ -881,33 +980,40 @@ object LoaderInstaller {
         baseVersionId: String = mcVersion,
         javaPath: String,
     ): String = withContext(Dispatchers.IO) {
-        emit("NeoForge", "正在下载 NeoForge 安装器...", 0.05f)
-        val installerUrls = listOf(
-            "https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/$loaderVersion/neoforge-$loaderVersion-installer.jar",
-            "https://maven.neoforged.net/releases/net/neoforged/neoforge/$loaderVersion/neoforge-$loaderVersion-installer.jar",
-            "https://maven.neoforged.net/net/neoforged/neoforge/$loaderVersion/neoforge-$loaderVersion-installer.jar",
-        )
+        emit("NeoForge", "正在准备下载 NeoForge 安装器...", 0.04f)
+        val installerUrls = DownloadManager.downloadProvider.injectURLWithCandidates(
+            "https://maven.neoforged.net/releases/net/neoforged/neoforge/$loaderVersion/neoforge-$loaderVersion-installer.jar"
+        ).toMutableList().apply {
+            add("https://maven.neoforged.net/net/neoforged/neoforge/$loaderVersion/neoforge-$loaderVersion-installer.jar")
+        }.distinct()
         val cacheDir = File(minecraftDir, "cache")
         cacheDir.mkdirs()
         val installerFile = File(cacheDir, "neoforge-$loaderVersion-installer.jar")
 
-        if (!installerFile.exists() || installerFile.length() < 1000) {
-            var got = false
-            for (attempt in 1..3) {
-                for (url in installerUrls) {
-                    installerFile.delete()
-                    println("[LoaderInstaller] 下载 NeoForge installer (尝试 $attempt): $url")
-                    if (downloadFile(url, installerFile) && installerFile.length() > 1000) {
-                        got = true
-                        break
-                    }
+        fun isValidNeoInstallerJar(file: File): Boolean {
+            if (!file.isFile || file.length() < 1000) return false
+            return runCatching {
+                java.util.zip.ZipFile(file).use { z ->
+                    z.getEntry("install_profile.json") != null && z.getEntry("version.json") != null
                 }
-                if (got) break
-            }
+            }.getOrDefault(false)
+        }
+
+        if (!isValidNeoInstallerJar(installerFile)) {
+            installerFile.delete()
+            val got = downloadWithProgress(
+                loaderName = "NeoForge",
+                label = "NeoForge 安装器",
+                urls = installerUrls,
+                dest = installerFile,
+                startFrac = 0.04f,
+                endFrac = 0.16f,
+                validate = ::isValidNeoInstallerJar,
+            )
             if (!got) throw RuntimeException("NeoForge installer 下载失败")
         }
 
-        emit("NeoForge", "正在解析安装器...", 0.15f)
+        emit("NeoForge", "正在解析安装器...", 0.17f)
         val zip = java.util.zip.ZipFile(installerFile)
         val installProfileEntry = zip.getEntry("install_profile.json")
             ?: throw RuntimeException("installer jar 中没有 install_profile.json")
@@ -1116,36 +1222,99 @@ object LoaderInstaller {
         startFraction: Float,
         endFraction: Float,
     ) = withContext(Dispatchers.IO) {
+        if (artifacts.isEmpty()) return@withContext
         val total = artifacts.size.coerceAtLeast(1)
         val done = java.util.concurrent.atomic.AtomicInteger(0)
-        val sem = kotlinx.coroutines.sync.Semaphore(10)
+        val totalDownloadedBytes = java.util.concurrent.atomic.AtomicLong(0L)
+        val lastEmitAt = java.util.concurrent.atomic.AtomicLong(0L)
+        val speedSampleAt = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+        val speedSampleBytes = java.util.concurrent.atomic.AtomicLong(0L)
+        val currentSpeedBps = java.util.concurrent.atomic.AtomicLong(0L)
+        val latestFile = java.util.concurrent.atomic.AtomicReference("")
+
+        fun maybeEmit(force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            val prevEmit = lastEmitAt.get()
+            if (!force && (now - prevEmit < 120L || !lastEmitAt.compareAndSet(prevEmit, now))) return
+            if (force) lastEmitAt.set(now)
+
+            val prevSample = speedSampleAt.get()
+            val elapsedMs = now - prevSample
+            if (elapsedMs >= 500L && speedSampleAt.compareAndSet(prevSample, now)) {
+                val curBytes = totalDownloadedBytes.get()
+                val delta = (curBytes - speedSampleBytes.getAndSet(curBytes)).coerceAtLeast(0L)
+                currentSpeedBps.set(delta * 1000L / elapsedMs.coerceAtLeast(1L))
+            }
+
+            val completed = done.get()
+            val fileRatio = completed.toFloat() / total.toFloat()
+            val progress = startFraction + (endFraction - startFraction) * fileRatio
+            val dlMb = formatMb(totalDownloadedBytes.get())
+            val spd = formatSpeed(currentSpeedBps.get())
+            val fileLabel = latestFile.get().takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
+            emit(
+                loaderName,
+                "下载依赖库 $completed/${artifacts.size} · ${dlMb} MB ($spd)$fileLabel",
+                progress.coerceIn(startFraction, endFraction),
+            )
+        }
+
+        val sem = kotlinx.coroutines.sync.Semaphore(12)
         coroutineScope {
             artifacts.map { item ->
                 launch {
                     sem.withPermit {
+                        currentCoroutineContext().ensureActive()
                         if (!(item.dest.exists() && item.dest.length() > 0L && (item.sha1 == null || verifyFile(item.dest, item.sha1)))) {
-                            var success = false
-                            for (url in item.urls.distinct()) {
-                                println("[LoaderInstaller] 下载依赖 (${item.label}): $url")
-                                item.dest.delete()
-                                if (!downloadFile(url, item.dest) || item.dest.length() <= 0L) {
-                                    continue
+                            val distinctUrls = item.urls.filter { it.isNotBlank() }.distinct()
+                            var lastDownloaded = 0L
+                            var success = runCatching {
+                                DownloadManager.downloadSingle(
+                                    DownloadTask(
+                                        url = distinctUrls.first(),
+                                        urls = distinctUrls,
+                                        dest = item.dest,
+                                        sha1 = item.sha1,
+                                    )
+                                ) { dl, _, _ ->
+                                    val delta = (dl - lastDownloaded).coerceAtLeast(0L)
+                                    lastDownloaded = dl
+                                    if (delta > 0L) {
+                                        totalDownloadedBytes.addAndGet(delta)
+                                        latestFile.set(item.dest.name)
+                                        maybeEmit(force = false)
+                                    }
                                 }
-                                if (item.sha1 != null && !verifyFile(item.dest, item.sha1)) {
+                            }.getOrElse { e ->
+                                if (e is CancellationException) throw e
+                                false
+                            }
+
+                            if (!success) {
+                                for (url in distinctUrls) {
+                                    currentCoroutineContext().ensureActive()
+                                    println("[LoaderInstaller] 备用通道下载依赖 (${item.label}): $url")
                                     item.dest.delete()
-                                    continue
+                                    if (!downloadFile(url, item.dest) || item.dest.length() <= 0L) {
+                                        continue
+                                    }
+                                    if (item.sha1 != null && !verifyFile(item.dest, item.sha1)) {
+                                        item.dest.delete()
+                                        continue
+                                    }
+                                    totalDownloadedBytes.addAndGet(item.dest.length())
+                                    success = true
+                                    break
                                 }
-                                success = true
-                                break
                             }
                             if (!success) {
                                 throw RuntimeException("下载失败: ${item.dest.name}")
                             }
                         }
 
-                        val current = done.incrementAndGet()
-                        val progress = startFraction + (endFraction - startFraction) * (current.toFloat() / total)
-                        emit(loaderName, "下载库文件 $current/${artifacts.size}: ${item.dest.name}", progress.coerceIn(startFraction, endFraction))
+                        latestFile.set(item.dest.name)
+                        done.incrementAndGet()
+                        maybeEmit(force = true)
                     }
                 }
             }.joinAll()
@@ -1160,7 +1329,7 @@ object LoaderInstaller {
         val raw = rawUrl.trim()
         val result = linkedSetOf<String>()
         if (raw.isNotBlank()) {
-            result.add(DownloadManager.mirrorUrl(raw))
+            result.addAll(DownloadManager.downloadProvider.injectURLWithCandidates(raw))
             result.add(raw)
         }
 
@@ -1304,7 +1473,12 @@ object LoaderInstaller {
         return recovered
     }
 
-    private suspend fun downloadClientMappings(mcVersion: String, outputFile: File) {
+    private suspend fun downloadClientMappings(
+        mcVersion: String,
+        outputFile: File,
+        loaderName: String = "Forge",
+        baseFrac: Float = 0.72f,
+    ) {
         val remote = VersionManifest.fetchVersionList().firstOrNull { it.id == mcVersion }
             ?: throw RuntimeException("无法获取 $mcVersion 的版本清单")
         val versionJsonText = httpGet(remote.url)
@@ -1315,14 +1489,18 @@ object LoaderInstaller {
             ?: throw RuntimeException("$mcVersion 缺少 client_mappings 下载地址")
 
         outputFile.parentFile?.mkdirs()
-        val candidates = linkedSetOf(DownloadManager.mirrorUrl(mappingUrl), mappingUrl)
-        for (url in candidates) {
-            outputFile.delete()
-            if (downloadFile(url, outputFile) && outputFile.length() > 0) {
-                return
-            }
+        val candidates = DownloadManager.downloadProvider.injectURLWithCandidates(mappingUrl).distinct()
+        val ok = downloadWithProgress(
+            loaderName = loaderName,
+            label = "Mojang 映射",
+            urls = candidates,
+            dest = outputFile,
+            startFrac = baseFrac,
+            endFrac = (baseFrac + 0.06f).coerceAtMost(0.92f),
+        )
+        if (!ok) {
+            throw RuntimeException("下载 client_mappings 失败: $mcVersion")
         }
-        throw RuntimeException("下载 client_mappings 失败: $mcVersion")
     }
 
     private fun patchNeoForgeBaseVersion(versionJsonFile: File, mcVersion: String, baseVersionId: String) {
@@ -1656,6 +1834,11 @@ object LoaderInstaller {
 
     private fun httpGet(url: String): String {
         try {
+            val text = DownloadManager.httpGetText(url).trim()
+            if (text.isNotBlank()) return text
+        } catch (_: Exception) {}
+
+        try {
             val proc = ProcessBuilder(
                 "curl.exe", "-sL", "--connect-timeout", "15", "--max-time", "60", url
             ).redirectErrorStream(true).start()
@@ -1775,16 +1958,16 @@ object LoaderInstaller {
         val jarFile = File(cacheDir, jarName)
 
         if (!jarFile.exists() || jarFile.length() < 10_000) {
-            emit("OptiFine", "正在下载 $jarName…", 0.05f)
-            var got = false
-            for (url in downloadUrls) {
-                jarFile.delete()
-                println("[LoaderInstaller] 下载 OptiFine: $url")
-                if (downloadFile(url, jarFile) && jarFile.length() > 10_000) {
-                    got = true
-                    break
-                }
-            }
+            jarFile.delete()
+            val got = downloadWithProgress(
+                loaderName = "OptiFine",
+                label = jarName,
+                urls = downloadUrls,
+                dest = jarFile,
+                startFrac = 0.04f,
+                endFrac = 0.48f,
+                validate = { it.isFile && it.length() > 10_000 },
+            )
             if (!got) {
                 throw RuntimeException(
                     "OptiFine $tag 下载失败，请检查网络或手动将 $jarName 放入 $cacheDir"

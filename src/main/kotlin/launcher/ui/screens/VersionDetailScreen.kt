@@ -54,6 +54,16 @@ fun VersionDetailScreen(version: RemoteVersion) {
     var installJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val downloadProgress by DownloadManager.progress.collectAsState()
     val loaderProgress by LoaderInstaller.progress.collectAsState()
+    val hubTasks by DownloadHub.tasks.collectAsState()
+    val targetTaskId = remember(version.id, customName) {
+        InstallOrchestrator.canonicalTaskId(version.id, customName.ifBlank { version.id })
+    }
+    val activeHubTask = hubTasks.firstOrNull { it.id == targetTaskId }
+        ?: hubTasks.firstOrNull {
+            it.type == DownloadHub.TaskType.JavaVersion &&
+                it.targetVersionId == version.id &&
+                (it.status == DownloadHub.TaskStatus.Running || it.status == DownloadHub.TaskStatus.Paused)
+        }
     val scrollState = rememberScrollState()
 
     // Loader 版本列表
@@ -467,75 +477,80 @@ fun VersionDetailScreen(version: RemoteVersion) {
                 }
             }
 
-            // 加载器安装进度
-            if (loaderProgress.isRunning || loaderProgress.done || loaderProgress.error.isNotBlank()) {
-                ElevatedCard(
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                    elevation = CardDefaults.elevatedCardElevation(defaultElevation = 1.dp),
-                    colors = CardDefaults.elevatedCardColors(
-                        containerColor = when {
-                            loaderProgress.error.isNotBlank() -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f)
-                            loaderProgress.done -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
-                            else -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.25f)
-                        }
-                    ),
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            when {
-                                loaderProgress.isRunning -> CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.tertiary)
-                                loaderProgress.done -> Icon(Icons.Filled.CheckCircle, null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                                else -> Icon(Icons.Filled.Error, null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
+            // 统一安装进度卡片（关联当前版本的 DownloadHub 任务，支持暂停/继续/取消）
+            if (activeHubTask != null) {
+                HubTaskProgressCard(task = activeHubTask)
+            } else {
+                // 加载器安装进度
+                if (loaderProgress.isRunning || loaderProgress.done || loaderProgress.error.isNotBlank()) {
+                    ElevatedCard(
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 1.dp),
+                        colors = CardDefaults.elevatedCardColors(
+                            containerColor = when {
+                                loaderProgress.error.isNotBlank() -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f)
+                                loaderProgress.done -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                                else -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.25f)
                             }
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                "${loaderProgress.loaderName}: ${loaderProgress.step}",
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        if (loaderProgress.isRunning) {
-                            Spacer(Modifier.height(10.dp))
-                            LinearProgressIndicator(
-                                progress = { loaderProgress.fraction },
-                                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)),
-                                color = MaterialTheme.colorScheme.tertiary,
-                                trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                            )
+                        ),
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                when {
+                                    loaderProgress.isRunning -> CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.tertiary)
+                                    loaderProgress.done -> Icon(Icons.Filled.CheckCircle, null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                                    else -> Icon(Icons.Filled.Error, null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    "${loaderProgress.loaderName}: ${loaderProgress.step}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (loaderProgress.isRunning) {
+                                Spacer(Modifier.height(10.dp))
+                                LinearProgressIndicator(
+                                    progress = { loaderProgress.fraction },
+                                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)),
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            // 下载进度
-            if (downloadProgress.isRunning) {
-                ElevatedCard(
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                    elevation = CardDefaults.elevatedCardElevation(defaultElevation = 1.dp),
-                    colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.18f)),
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.primary)
-                            Spacer(Modifier.width(10.dp))
-                            Text(downloadProgress.currentFile, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                            Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                                Text(downloadProgress.speedMbps, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                // 下载进度
+                if (downloadProgress.isRunning) {
+                    ElevatedCard(
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 1.dp),
+                        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.18f)),
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.primary)
+                                Spacer(Modifier.width(10.dp))
+                                Text(downloadProgress.currentFile, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                                    Text(downloadProgress.speedMbps, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                }
                             }
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        LinearProgressIndicator(
-                            progress = { downloadProgress.fraction },
-                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)),
-                            color = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                            Text("${downloadProgress.completedFiles}/${downloadProgress.totalFiles} 文件", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("${"%.1f".format(downloadProgress.downloadedBytes / 1_048_576.0)} MB", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(10.dp))
+                            LinearProgressIndicator(
+                                progress = { downloadProgress.fraction },
+                                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                                Text("${downloadProgress.completedFiles}/${downloadProgress.totalFiles} 文件", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("${"%.1f".format(downloadProgress.downloadedBytes / 1_048_576.0)} MB", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
                     }
                 }
@@ -569,9 +584,16 @@ fun VersionDetailScreen(version: RemoteVersion) {
 
             Spacer(Modifier.height(4.dp))
 
-            // 确认安装按钮
+            // 确认 / 继续安装按钮
+            val isTaskRunning = activeHubTask?.status == DownloadHub.TaskStatus.Running
+            val isTaskPaused = activeHubTask?.status == DownloadHub.TaskStatus.Paused
             Button(
                 onClick = {
+                    if (isTaskPaused) {
+                        InstallOrchestrator.resumeTask(activeHubTask?.id ?: targetTaskId)
+                        Navigator.back()
+                        return@Button
+                    }
                     isInstalling = true
                     installMessage = ""
                     installJob = scope.launch {
@@ -619,17 +641,31 @@ fun VersionDetailScreen(version: RemoteVersion) {
                 },
                 modifier = Modifier.fillMaxWidth().height(54.dp),
                 shape = RoundedCornerShape(16.dp),
-                enabled = !isInstalling && !downloadProgress.isRunning,
+                enabled = !isInstalling && !isTaskRunning,
                 elevation = ButtonDefaults.buttonElevation(defaultElevation = 4.dp),
             ) {
-                if (isInstalling) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
-                    Spacer(Modifier.width(10.dp))
-                    Text("正在启动安装…", style = MaterialTheme.typography.titleSmall)
-                } else {
-                    Icon(Icons.Filled.RocketLaunch, null, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Text("确认下载并安装", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
+                val pct = activeHubTask?.let { (it.fraction.coerceIn(0f, 1f) * 100).toInt().coerceIn(0, 100) } ?: 0
+                when {
+                    isTaskPaused -> {
+                        Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text("继续安装 (${pct}%)", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
+                    }
+                    isTaskRunning -> {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        Spacer(Modifier.width(10.dp))
+                        Text("正在安装 (${pct}%)…", style = MaterialTheme.typography.titleSmall)
+                    }
+                    isInstalling -> {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        Spacer(Modifier.width(10.dp))
+                        Text("正在启动安装…", style = MaterialTheme.typography.titleSmall)
+                    }
+                    else -> {
+                        Icon(Icons.Filled.RocketLaunch, null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text("确认下载并安装", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
+                    }
                 }
             }
 
@@ -658,9 +694,14 @@ private suspend fun fetchLoaderVersions(mcVersion: String, loader: LoaderOption)
     }
 }
 
-// 通用 HTTP GET：先 curl.exe，后 HttpURLConnection（解决 JVM SSL 问题） 
+// 通用 HTTP GET：复用 DownloadManager 系统代理 HTTP/1.1 客户端，失败再用 curl 兜底
 private fun loaderHttpGet(url: String): String {
-    // curl 优先（Fabric 响应很大，给充足超时）
+    try {
+        val text = DownloadManager.httpGetText(url).trim()
+        if (text.isNotBlank()) return text
+    } catch (e: Exception) {
+        println("[LoaderFetch] HTTP 客户端失败 url=$url: ${e.message}")
+    }
     try {
         val proc = ProcessBuilder(
             "curl.exe", "-sL", "--connect-timeout", "15", "--max-time", "60", url
@@ -669,42 +710,17 @@ private fun loaderHttpGet(url: String): String {
         val ok = proc.waitFor(65, java.util.concurrent.TimeUnit.SECONDS)
         if (ok && proc.exitValue() == 0 && text.isNotBlank()) {
             val trimmed = text.trim()
-            // 基本 JSON 验证：以 [ 或 { 开头
-            if (trimmed.startsWith("[") || trimmed.startsWith("{")) return trimmed
+            if (trimmed.startsWith("[") || trimmed.startsWith("{") || trimmed.startsWith("<")) return trimmed
         }
-        println("[LoaderFetch] curl 失败 url=$url exitCode=${if (ok) proc.exitValue() else "timeout"}")
-    } catch (e: Exception) {
-        println("[LoaderFetch] curl 异常: ${e.message}")
-    }
-
-    // fallback: HttpURLConnection
-    try {
-        val conn = java.net.URI(url).toURL().openConnection() as java.net.HttpURLConnection
-        conn.connectTimeout = 15_000
-        conn.readTimeout = 60_000
-        conn.setRequestProperty("User-Agent", "MD3L/1.1")
-        val code = conn.responseCode
-        if (code == 200) {
-            val text = conn.inputStream.bufferedReader().readText()
-            conn.disconnect()
-            if (text.isNotBlank()) return text.trim()
-        }
-        conn.disconnect()
-        println("[LoaderFetch] HTTP fallback 失败 url=$url code=$code")
-    } catch (e: Exception) {
-        println("[LoaderFetch] HTTP fallback 异常: ${e.message}")
-    }
-
+    } catch (_: Exception) {}
     return ""
 }
 
 private suspend fun fetchFabricVersions(mcVersion: String): List<LoaderVersionItem> = withContext(Dispatchers.IO) {
     try {
-        // BMCLAPI 镜像优先，官方备选
-        val urls = listOf(
-            "https://bmclapi2.bangbang93.com/fabric-meta/v2/versions/loader/$mcVersion",
-            "https://meta.fabricmc.net/v2/versions/loader/$mcVersion",
-        )
+        val urls = DownloadManager.downloadProvider
+            .injectURLWithCandidates("https://meta.fabricmc.net/v2/versions/loader/$mcVersion")
+            .distinct()
         var text = ""
         for (url in urls) {
             try { text = loaderHttpGet(url); if (text.isNotBlank()) break } catch (_: Exception) {}
@@ -773,14 +789,37 @@ private suspend fun fetchNeoForgeVersions(mcVersion: String): List<LoaderVersion
         for (url in urls) {
             try { text = loaderHttpGet(url); if (text.isNotBlank()) break } catch (_: Exception) {}
         }
-        if (text.isBlank()) return@withContext emptyList()
-        val arr = httpJson.parseToJsonElement(text).jsonArray
-        arr.mapNotNull { el ->
-            val ver = el.jsonObject["version"]?.jsonPrimitive?.contentOrNull
-                ?: el.jsonPrimitive.contentOrNull
-                ?: return@mapNotNull null
-            LoaderVersionItem(ver)
-        }.reversed()
+        if (text.isNotBlank()) {
+            val arr = httpJson.parseToJsonElement(text).jsonArray
+            val items = arr.mapNotNull { el ->
+                val ver = el.jsonObject["version"]?.jsonPrimitive?.contentOrNull
+                    ?: el.jsonPrimitive.contentOrNull
+                    ?: return@mapNotNull null
+                LoaderVersionItem(ver)
+            }.reversed()
+            if (items.isNotEmpty()) return@withContext items
+        }
+
+        // 官方 NeoForge maven metadata 兜底 (HMCL 逻辑: mcVersion 1.20.4 -> 20.4.*)
+        val parts = mcVersion.split(".")
+        if (parts.size >= 2 && parts[0] == "1") {
+            val nfPrefix = if (parts.size == 2) "${parts[1]}.0." else "${parts[1]}.${parts[2]}."
+            val metaText = listOf(
+                "https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/maven-metadata.xml",
+                "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml",
+            ).asSequence().mapNotNull { runCatching { loaderHttpGet(it) }.getOrNull() }.firstOrNull { it.isNotBlank() }
+            if (!metaText.isNullOrBlank()) {
+                val versions = Regex("<version>([^<]+)</version>")
+                    .findAll(metaText)
+                    .mapNotNull { it.groupValues.getOrNull(1) }
+                    .filter { it.startsWith(nfPrefix) }
+                    .distinct()
+                    .toList()
+                    .reversed()
+                if (versions.isNotEmpty()) return@withContext versions.map { LoaderVersionItem(it) }
+            }
+        }
+        emptyList()
     } catch (_: Exception) { emptyList() }
 }
 

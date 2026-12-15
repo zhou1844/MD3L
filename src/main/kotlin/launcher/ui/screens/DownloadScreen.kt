@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
@@ -51,9 +52,13 @@ fun BedrockVersionDetailScreen(version: WUDownloadClient.WUVersion) {
 
     val keyPreview = remember(version.name, version.packageType) { "${version.name}_${version.packageType}" }
     val downloadingVersions by BedrockDownloadManager.downloadingVersions.collectAsState()
+    val pausedVersions by BedrockDownloadManager.pausedVersionKeys.collectAsState()
     val downloadResults by BedrockDownloadManager.downloadResults.collectAsState()
     val installProgress by BedrockDownloadManager.installProgress.collectAsState()
+    val hubTasks by DownloadHub.tasks.collectAsState()
+    val hubTask = hubTasks.firstOrNull { it.id == "bedrock_$keyPreview" }
     val isDownloading = keyPreview in downloadingVersions
+    val isPaused = (keyPreview in pausedVersions) || (hubTask?.status == DownloadHub.TaskStatus.Paused)
     val result = downloadResults[keyPreview]
 
     val isPreview = version.packageType.lowercase().contains("preview")
@@ -188,8 +193,10 @@ fun BedrockVersionDetailScreen(version: WUDownloadClient.WUVersion) {
             }
         }
 
-        // 进度卡片
-        if (isDownloading && installProgress.versionKey == keyPreview && installProgress.phase.isNotBlank()) {
+        // 进度卡片（统一对接 DownloadHub，支持暂停 / 继续 / 取消）
+        if (hubTask != null && (isDownloading || isPaused || hubTask.status == DownloadHub.TaskStatus.Running || hubTask.status == DownloadHub.TaskStatus.Paused)) {
+            HubTaskProgressCard(task = hubTask)
+        } else if (isDownloading && installProgress.versionKey == keyPreview && installProgress.phase.isNotBlank()) {
             ElevatedCard(
                 shape = RoundedCornerShape(18.dp),
                 modifier = Modifier.fillMaxWidth(),
@@ -212,7 +219,7 @@ fun BedrockVersionDetailScreen(version: WUDownloadClient.WUVersion) {
                     }
                 }
             }
-        } else if (!result.isNullOrBlank()) {
+        } else if (!result.isNullOrBlank() && !isPaused) {
             val isErr = "失败" in result || "错误" in result || "取消" in result
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -247,7 +254,7 @@ fun BedrockVersionDetailScreen(version: WUDownloadClient.WUVersion) {
 
         Spacer(Modifier.weight(1f))
 
-        // 安装按钮
+        // 安装 / 继续下载按钮
         Button(
             onClick = {
                 val finalName = version.name
@@ -256,15 +263,19 @@ fun BedrockVersionDetailScreen(version: WUDownloadClient.WUVersion) {
                     return@Button
                 }
                 localError = ""
-                scope.launch {
-                    runCatching {
-                        BedrockDownloadManager.launchDownloadWU(
-                            ver = version,
-                            source = selectedSource,
-                            installVersionName = finalName,
-                        )
-                    }.onFailure {
-                        localError = "启动下载失败: ${it.message}"
+                if (isPaused) {
+                    BedrockDownloadManager.resumeDownload(keyPreview)
+                } else {
+                    scope.launch {
+                        runCatching {
+                            BedrockDownloadManager.launchDownloadWU(
+                                ver = version,
+                                source = selectedSource,
+                                installVersionName = finalName,
+                            )
+                        }.onFailure {
+                            localError = "启动下载失败: ${it.message}"
+                        }
                     }
                 }
             },
@@ -277,14 +288,23 @@ fun BedrockVersionDetailScreen(version: WUDownloadClient.WUVersion) {
                 contentColor = if (isPreview) MaterialTheme.colorScheme.onTertiary else MaterialTheme.colorScheme.onPrimary,
             ),
         ) {
-            if (isDownloading) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
-                Spacer(Modifier.width(10.dp))
-                Text("安装中…", style = MaterialTheme.typography.titleSmall)
-            } else {
-                Icon(Icons.Filled.RocketLaunch, null, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(10.dp))
-                Text("开始下载并安装", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
+            val pct = ((hubTask?.fraction ?: installProgress.fraction).coerceIn(0f, 1f) * 100).toInt()
+            when {
+                isPaused -> {
+                    Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text("继续下载 (${pct}%)", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
+                }
+                isDownloading -> {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                    Spacer(Modifier.width(10.dp))
+                    Text("安装中 (${pct}%)…", style = MaterialTheme.typography.titleSmall)
+                }
+                else -> {
+                    Icon(Icons.Filled.RocketLaunch, null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text("开始下载并安装", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
+                }
             }
         }
 
@@ -368,39 +388,168 @@ private fun BlockIcon(tab: JavaVersionTab, size: Int = 32) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-//  全局下载进度条（Java / 基岩共用）
+//  全局下载进度卡片 & 统一任务横幅（Java / 基岩共用）
 // ═════════════════════════════════════════════════════════════════════════════
 @Composable
-private fun DownloadProgressBanner() {
-    val downloadProgress by DownloadManager.progress.collectAsState()
-    if (downloadProgress.isRunning) {
-        ElevatedCard(
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.elevatedCardColors(
-                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.15f),
-            ),
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.CloudDownload, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(downloadProgress.currentFile, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
-                    Text(downloadProgress.speedMbps, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+internal fun HubTaskProgressCard(
+    task: DownloadHub.HubTask,
+    modifier: Modifier = Modifier,
+) {
+    val isRunning = task.status == DownloadHub.TaskStatus.Running
+    val isPaused = task.status == DownloadHub.TaskStatus.Paused
+    val isDone = task.status == DownloadHub.TaskStatus.Done
+    val isError = task.status == DownloadHub.TaskStatus.Error
+    val pct = (task.fraction.coerceIn(0f, 1f) * 100).toInt().coerceIn(0, 100)
+
+    ElevatedCard(
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier.fillMaxWidth(),
+        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 1.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = when {
+                isError -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f)
+                isDone -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)
+                isPaused -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                else -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.16f)
+            },
+        ),
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                when {
+                    isRunning -> CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    isPaused -> Icon(
+                        Icons.Filled.PauseCircle,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.tertiary,
+                    )
+                    isDone -> Icon(
+                        Icons.Filled.CheckCircle,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    else -> Icon(
+                        Icons.Filled.Error,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.error,
+                    )
                 }
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        task.name,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        task.step.ifBlank { if (isPaused) "已暂停" else task.error },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (isRunning || isPaused || isDone) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                    ) {
+                        Text(
+                            "$pct%",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+                if (isRunning || isPaused) {
+                    if (DownloadHub.hasPauseResume(task.id)) {
+                        IconButton(
+                            onClick = { if (isPaused) DownloadHub.resume(task.id) else DownloadHub.pause(task.id) },
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(
+                                if (isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                                contentDescription = if (isPaused) "继续" else "暂停",
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { DownloadHub.close(task.id) },
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "取消",
+                            modifier = Modifier.size(17.dp),
+                            tint = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                } else {
+                    IconButton(
+                        onClick = { DownloadHub.close(task.id) },
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "关闭",
+                            modifier = Modifier.size(17.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            if (isRunning || isPaused) {
                 Spacer(Modifier.height(8.dp))
                 LinearProgressIndicator(
-                    progress = { downloadProgress.fraction },
-                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
-                    color = MaterialTheme.colorScheme.primary,
+                    progress = { task.fraction.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                    color = if (isPaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
                     trackColor = MaterialTheme.colorScheme.surfaceVariant,
                 )
-                Spacer(Modifier.height(4.dp))
-                Text("${downloadProgress.completedFiles}/${downloadProgress.totalFiles}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        Spacer(Modifier.height(12.dp))
     }
+}
+
+@Composable
+private fun DownloadProgressBanner() {
+    val hubTasks by DownloadHub.tasks.collectAsState()
+    val active = remember(hubTasks) {
+        hubTasks.filter {
+            it.status == DownloadHub.TaskStatus.Running || it.status == DownloadHub.TaskStatus.Paused
+        }
+    }
+    if (active.isEmpty()) return
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        active.take(2).forEach { task ->
+            HubTaskProgressCard(
+                task = task,
+                modifier = Modifier.clickable { Navigator.navigate(Route.DownloadManager) },
+            )
+        }
+        if (active.size > 2) {
+            TextButton(
+                onClick = { Navigator.navigate(Route.DownloadManager) },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                modifier = Modifier.align(Alignment.End),
+            ) {
+                Text("在下载管理查看全部 ${active.size} 个任务", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+    Spacer(Modifier.height(10.dp))
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -626,6 +775,7 @@ private fun JavaDownloadContent() {
                 }
             }
         } else {
+            val hubTasks by DownloadHub.tasks.collectAsState()
             Box(modifier = Modifier.fillMaxSize()) {
                 LazyColumn(
                     state = listState,
@@ -633,6 +783,15 @@ private fun JavaDownloadContent() {
                     modifier = Modifier.fillMaxSize().padding(end = 8.dp),
                 ) {
                     items(filtered, key = { it.id }) { version ->
+                        val activeTask = hubTasks.firstOrNull { task ->
+                            task.type == DownloadHub.TaskType.JavaVersion &&
+                                (task.status == DownloadHub.TaskStatus.Running || task.status == DownloadHub.TaskStatus.Paused) &&
+                                (task.targetVersionId == version.id || task.id == "java_${version.id}" || task.id.startsWith("java_${version.id}-"))
+                        }
+                        val isPaused = activeTask?.status == DownloadHub.TaskStatus.Paused
+                        val isRunning = activeTask?.status == DownloadHub.TaskStatus.Running
+                        val pct = activeTask?.let { (it.fraction.coerceIn(0f, 1f) * 100).toInt().coerceIn(0, 100) } ?: 0
+
                         ElevatedCard(
                             onClick = { Navigator.navigate(Route.VersionDetail(version)) },
                             shape = RoundedCornerShape(18.dp),
@@ -640,14 +799,60 @@ private fun JavaDownloadContent() {
                             elevation = CardDefaults.elevatedCardElevation(defaultElevation = 1.dp),
                             colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
                         ) {
-                            Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                                BlockIcon(selectedTab, size = 40)
-                                Spacer(Modifier.width(14.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(version.id, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
-                                    Text("${version.type} · ${version.releaseTime.take(10)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Column(modifier = Modifier.padding(16.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    BlockIcon(selectedTab, size = 40)
+                                    Spacer(Modifier.width(14.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(version.id, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
+                                        if (activeTask != null) {
+                                            Text(
+                                                "${if (isPaused) "已暂停" else "下载中"} $pct% · ${activeTask.step}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isPaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        } else {
+                                            Text("${version.type} · ${version.releaseTime.take(10)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                    if (activeTask != null && DownloadHub.hasPauseResume(activeTask.id)) {
+                                        IconButton(
+                                            onClick = { if (isPaused) DownloadHub.resume(activeTask.id) else DownloadHub.pause(activeTask.id) },
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Icon(
+                                                if (isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                                                contentDescription = if (isPaused) "继续下载" else "暂停下载",
+                                                modifier = Modifier.size(18.dp),
+                                                tint = MaterialTheme.colorScheme.primary,
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { DownloadHub.close(activeTask.id) },
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.Close,
+                                                contentDescription = "取消下载",
+                                                modifier = Modifier.size(17.dp),
+                                                tint = MaterialTheme.colorScheme.error,
+                                            )
+                                        }
+                                    } else if (!isRunning) {
+                                        Icon(Icons.AutoMirrored.Filled.ArrowForwardIos, null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f))
+                                    }
                                 }
-                                Icon(Icons.AutoMirrored.Filled.ArrowForwardIos, null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f))
+                                if (activeTask != null) {
+                                    Spacer(Modifier.height(8.dp))
+                                    LinearProgressIndicator(
+                                        progress = { activeTask.fraction.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                                        color = if (isPaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                                    )
+                                }
                             }
                         }
                     }
@@ -833,6 +1038,8 @@ private fun BedrockDownloadContent() {
                 }
             }
         } else {
+            val pausedVersions by BedrockDownloadManager.pausedVersionKeys.collectAsState()
+            val hubTasks by DownloadHub.tasks.collectAsState()
             Box(modifier = Modifier.fillMaxSize()) {
             LazyColumn(
                 state = listState,
@@ -841,11 +1048,20 @@ private fun BedrockDownloadContent() {
             ) {
                 items(filtered, key = { "${it.name}_${it.packageType}" }) { ver ->
                     val versionKey = "${ver.name}_${ver.packageType}"
+                    val hubTask = hubTasks.firstOrNull { it.id == "bedrock_$versionKey" }
                     val isDownloading = versionKey in downloadingVersions
+                    val isPaused = (versionKey in pausedVersions) || (hubTask?.status == DownloadHub.TaskStatus.Paused)
                     val result = downloadResults[versionKey]
+                    val ip = installProgress
+                    val frac = when {
+                        hubTask != null && (isDownloading || isPaused) -> hubTask.fraction.coerceIn(0f, 1f)
+                        isDownloading && ip.versionKey == versionKey -> ip.fraction.coerceIn(0f, 1f)
+                        else -> 0f
+                    }
+                    val pct = (frac * 100).toInt().coerceIn(0, 100)
 
                     ElevatedCard(
-                        onClick = { if (!isDownloading) Navigator.navigate(Route.BedrockVersionDetail(ver)) },
+                        onClick = { Navigator.navigate(Route.BedrockVersionDetail(ver)) },
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth(),
                         elevation = CardDefaults.elevatedCardElevation(defaultElevation = 1.dp),
@@ -889,42 +1105,54 @@ private fun BedrockDownloadContent() {
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                 )
-                                val ip = installProgress
-                                if (isDownloading && ip.versionKey == versionKey && ip.phase.isNotEmpty()) {
+                                if (isDownloading || isPaused) {
+                                    val msg = hubTask?.step?.ifBlank { if (isPaused) "已暂停" else "下载中…" }
+                                        ?: if (ip.versionKey == versionKey) ip.message else if (isPaused) "已暂停" else "下载中…"
                                     Spacer(Modifier.height(4.dp))
                                     Text(
-                                        ip.message,
+                                        "$pct% · $msg",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = when (ip.phase) {
-                                            "error" -> MaterialTheme.colorScheme.error
-                                            "done" -> MaterialTheme.colorScheme.primary
-                                            else -> MaterialTheme.colorScheme.tertiary
-                                        },
+                                        color = if (isPaused) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.tertiary,
                                         maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                    if (ip.phase != "done" && ip.phase != "error") {
+                                    Spacer(Modifier.height(3.dp))
+                                    LinearProgressIndicator(
+                                        progress = { frac },
+                                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                                        color = if (isPaused) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+                                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                                    )
+                                } else {
+                                    val showInlineResult = result?.let {
+                                        "失败" in it || "错误" in it || "取消" in it
+                                    } == true
+                                    if (showInlineResult) {
                                         Spacer(Modifier.height(2.dp))
-                                        LinearProgressIndicator(
-                                            progress = { ip.fraction.coerceIn(0f, 1f) },
-                                            modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
-                                            color = MaterialTheme.colorScheme.tertiary,
+                                        Text(
+                                            result!!,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.error,
                                         )
                                     }
                                 }
-                                val showInlineResult = result?.let {
-                                    "失败" in it || "错误" in it || "取消" in it || "暂停" in it
-                                } == true
-                                if (showInlineResult) {
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        result!!,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.error,
-                                    )
-                                }
                             }
 
-                            if (isDownloading) {
+                            if (isDownloading || isPaused) {
+                                IconButton(
+                                    onClick = {
+                                        if (isPaused) BedrockDownloadManager.resumeDownload(versionKey)
+                                        else BedrockDownloadManager.pauseDownload(versionKey)
+                                    },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        if (isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                                        contentDescription = if (isPaused) "继续下载" else "暂停下载",
+                                        modifier = Modifier.size(18.dp),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
                                 IconButton(
                                     onClick = { BedrockDownloadManager.cancelDownload(versionKey) },
                                     modifier = Modifier.size(32.dp),

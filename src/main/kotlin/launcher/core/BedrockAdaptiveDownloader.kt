@@ -35,7 +35,7 @@ import kotlin.math.min
  */
 object BedrockAdaptiveDownloader {
 
-    private fun detectSystemProxySelector(): ProxySelector {
+    fun detectSystemProxySelector(): ProxySelector {
         val defaultSelector = ProxySelector.getDefault()
         return object : ProxySelector() {
             override fun select(uri: URI?): List<Proxy> {

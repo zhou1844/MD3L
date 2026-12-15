@@ -70,17 +70,14 @@ object DownloadManager {
     // body 传输停滞超时：10 秒内无任何新增字节则判定连接假死，强制中断并切换候选源（慢源快速失败） 
     private const val STALL_TIMEOUT_MS = 10_000L
 
-    // 全局默认并发数 
-    val DEFAULT_CONCURRENCY: Int = minOf(Runtime.getRuntime().availableProcessors() * 4, 64)
+    // 默认并发数（对齐 HMCL：避免 64 并发把 BMCLAPI 打成 Connection reset）
+    val DEFAULT_CONCURRENCY: Int = maxOf(Runtime.getRuntime().availableProcessors() * 2, 6).coerceAtMost(16)
 
-    // 全局信号量 
-    private val GLOBAL_SEMAPHORE = Semaphore(DEFAULT_CONCURRENCY)
-
-    // 全局 HTTP 客户端 — HTTP/2 
-    // 连接超时 8 秒（慢源快速失败切镜像） 
+    // 全局 HTTP 客户端 — HTTP/1.1 + 系统代理自动感知（规避 HTTP/2 多路连接重置与超时）
     private val httpClient: HttpClient = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofMillis(8_000))
-        .version(HttpClient.Version.HTTP_2)
+        .connectTimeout(Duration.ofSeconds(15))
+        .version(HttpClient.Version.HTTP_1_1)
+        .proxy(BedrockAdaptiveDownloader.detectSystemProxySelector())
         .followRedirects(HttpClient.Redirect.NEVER)  // 手动处理重定向
         .build()
 
@@ -105,24 +102,62 @@ object DownloadManager {
 
     private var downloadJob: Job? = null
 
-    // 当前下载源 
+    // 当前下载源（默认参照 HMCL AutoDownloadProvider：BMCLAPI 优先 + Mojang 官方兜底）
     @Volatile
-    var downloadProvider: DownloadProvider = BMCLAPIDownloadProvider
+    var downloadProvider: DownloadProvider = AutoDownloadProvider(BMCLAPIDownloadProvider, MojangDownloadProvider)
 
-    // ========== 向后兼容：mirrorUrl / activeMirror ==========
-    // 旧代码大量引用这些 API，这里委托给 BMCLAPIDownloadProvider.injectURL()
-
-    // 当前镜像名称（向后兼容） 
     @Volatile
     var activeMirror: String = "bmclapi"
         set(value) {
             field = value
-            if (downloadProvider is BMCLAPIDownloadProvider) {
-                // 彻底禁用官方源：无论传入何值（含旧配置遗留的 "official"），
-                // apiRoot 恒为 BMCLAPI 镜像，杜绝把 Mojang 域名替换成空前缀导致的坏 URL 与卡死。
-                (downloadProvider as BMCLAPIDownloadProvider).apiRoot = "https://bmclapi2.bangbang93.com"
+            BMCLAPIDownloadProvider.apiRoot = "https://bmclapi2.bangbang93.com"
+            downloadProvider = when (value.lowercase()) {
+                "official" -> AutoDownloadProvider(MojangDownloadProvider, BMCLAPIDownloadProvider)
+                else -> AutoDownloadProvider(BMCLAPIDownloadProvider, MojangDownloadProvider)
             }
         }
+
+    fun httpGetText(url: String, timeoutSec: Long = 20): String {
+        val candidates = downloadProvider.injectURLWithCandidates(url)
+        var lastErr: Throwable? = null
+        for (candidate in candidates) {
+            try {
+                var currentURI = URI(candidate)
+                val redirects = mutableListOf<URI>()
+                while (true) {
+                    val req = HttpRequest.newBuilder(currentURI)
+                        .timeout(Duration.ofSeconds(timeoutSec))
+                        .header("User-Agent", "MD3L/1.4.5")
+                        .header("Accept-Encoding", "gzip")
+                        .GET()
+                        .build()
+                    val resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream())
+                    val code = resp.statusCode()
+                    if (code in 300..308 && code != 306 && code != 304 && redirects.size < 15) {
+                        val loc = resp.headers().firstValue("Location").orElse(null)
+                        resp.body().close()
+                        if (loc.isNullOrBlank()) throw IOException("Empty redirect for $currentURI")
+                        val target = currentURI.resolve(loc.replace(" ", "%20"))
+                        redirects.add(target)
+                        currentURI = target
+                        continue
+                    }
+                    if (code !in 200..299) {
+                        resp.body().close()
+                        throw IOException("HTTP $code for $candidate")
+                    }
+                    val encoding = resp.headers().firstValue("Content-Encoding").map { it.lowercase() }.orElse("")
+                    resp.body().use { raw ->
+                        val stream = if (encoding == "gzip") GZIPInputStream(raw) else raw
+                        return stream.bufferedReader(Charsets.UTF_8).readText()
+                    }
+                }
+            } catch (e: Throwable) {
+                lastErr = e
+            }
+        }
+        throw lastErr ?: IOException("请求失败: $url")
+    }
 
     // 镜像 URL 替换（向后兼容，委托给 BMCLAPIDownloadProvider.injectURL） 
     fun mirrorUrl(original: String): String {
@@ -200,47 +235,83 @@ object DownloadManager {
         if (tasks.isEmpty()) return
         downloadJob?.cancel()
 
+        val effectiveConcurrency = maxConcurrency.coerceIn(4, 16)
         val sortedTasks = tasks.sortedByDescending { it.size }
-        val failed = mutableListOf<String>()
+        val failedTasks = mutableListOf<DownloadTask>()
+        val failedMessages = mutableListOf<String>()
         val totalBytes = sortedTasks.filter { it.size > 0 }.sumOf { it.size }
         val completedFiles = AtomicLong(0)
         val downloadedBytes = AtomicLong(0)
+        val lastUiEmitMs = AtomicLong(0L)
+
+        fun emitProgressSnapshot(fileName: String? = null, force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            val prev = lastUiEmitMs.get()
+            if (!force && now - prev < 120L) return
+            if (!force && !lastUiEmitMs.compareAndSet(prev, now)) return
+            val cur = _progress.value
+            if (!cur.isRunning && !force) return
+            _progress.value = cur.copy(
+                completedFiles = completedFiles.get().toInt(),
+                downloadedBytes = downloadedBytes.get(),
+                currentFile = fileName ?: cur.currentFile,
+            )
+        }
 
         _progress.value = DownloadProgress(
             totalFiles = sortedTasks.size,
             totalBytes = totalBytes,
             isRunning = true,
+            currentFile = sortedTasks.firstOrNull()?.dest?.name.orEmpty(),
         )
 
         val job = scope.launch {
             try {
-                val jobs = sortedTasks.map { task ->
-                    launch {
-                        GLOBAL_SEMAPHORE.withPermit {
-                            _progress.value = _progress.value.copy(currentFile = task.dest.name)
-                            val ok = downloadSingleFile(task) { bytes ->
-                                if (bytes > 0) {
-                                    downloadedBytes.addAndGet(bytes)
-                                    globalDownloadSpeed.addAndGet(bytes)
+                suspend fun runBatch(batch: List<DownloadTask>, concurrency: Int): List<DownloadTask> {
+                    val sem = Semaphore(concurrency)
+                    val batchFailed = Collections.synchronizedList(mutableListOf<DownloadTask>())
+                    val workers = batch.map { task ->
+                        launch {
+                            sem.withPermit {
+                                emitProgressSnapshot(fileName = task.dest.name)
+                                var fileRead = 0L
+                                val ok = downloadSingleFile(task) { bytes ->
+                                    if (bytes > 0) {
+                                        fileRead += bytes
+                                        downloadedBytes.addAndGet(bytes)
+                                        globalDownloadSpeed.addAndGet(bytes)
+                                        emitProgressSnapshot(fileName = task.dest.name)
+                                    }
                                 }
-                            }
-                            if (ok) {
-                                val completed = completedFiles.incrementAndGet()
-                                _progress.value = _progress.value.copy(
-                                    completedFiles = completed.toInt(),
-                                    downloadedBytes = downloadedBytes.get(),
-                                )
-                            } else {
-                                synchronized(failed) { failed.add(task.url) }
+                                if (ok) {
+                                    completedFiles.incrementAndGet()
+                                    emitProgressSnapshot(fileName = task.dest.name, force = true)
+                                } else {
+                                    if (fileRead > 0L) downloadedBytes.addAndGet(-fileRead)
+                                    batchFailed.add(task)
+                                }
                             }
                         }
                     }
+                    workers.joinAll()
+                    return batchFailed.toList()
                 }
-                jobs.joinAll()
+
+                var remaining = runBatch(sortedTasks, effectiveConcurrency)
+                if (remaining.isNotEmpty() && isActive) {
+                    delay(600)
+                    remaining = runBatch(remaining, minOf(6, effectiveConcurrency))
+                }
+                remaining.forEach { t ->
+                    synchronized(failedTasks) { failedTasks.add(t) }
+                    synchronized(failedMessages) { failedMessages.add("${t.dest.name} (${t.url})") }
+                }
             } finally {
                 _progress.value = _progress.value.copy(
                     isRunning = false,
-                    failed = failed.toList(),
+                    completedFiles = completedFiles.get().toInt(),
+                    downloadedBytes = downloadedBytes.get(),
+                    failed = failedMessages.toList(),
                 )
             }
         }
@@ -251,8 +322,8 @@ object DownloadManager {
         val finalProgress = _progress.value
         if (finalProgress.failed.isNotEmpty()) {
             val failedCount = finalProgress.failed.size
-            val firstUrl = finalProgress.failed.firstOrNull() ?: "?"
-            throw RuntimeException("下载失败 ${failedCount}个文件（如 $firstUrl）")
+            val firstDesc = finalProgress.failed.firstOrNull() ?: "?"
+            throw RuntimeException("下载失败 ${failedCount} 个文件（如 $firstDesc）")
         }
     }
 
@@ -400,18 +471,20 @@ object DownloadManager {
         task: DownloadTask,
         onProgress: (downloaded: Long, total: Long, speedBytesPerSec: Long) -> Unit,
     ): Boolean = withContext(Dispatchers.IO) {
-        GLOBAL_SEMAPHORE.withPermit {
-            val startedAt = System.currentTimeMillis()
-            var downloaded = 0L
-            var total = task.size
-            downloadSingleFile(task, onBytesRead = { bytes ->
+        val startedAt = System.currentTimeMillis()
+        var downloaded = 0L
+        var knownTotal = task.size
+        downloadSingleFile(
+            task = task,
+            onContentLength = { len -> if (len > 0L) knownTotal = len },
+            onBytesRead = { bytes ->
                 downloaded += bytes
                 globalDownloadSpeed.addAndGet(bytes)
                 val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
                 val speed = downloaded * 1000L / elapsed
-                onProgress(downloaded, total, speed)
-            })
-        }
+                onProgress(downloaded, knownTotal, speed)
+            },
+        )
     }
 
     // ========== 核心单文件下载 ==========
@@ -431,6 +504,7 @@ object DownloadManager {
      */
     private suspend fun downloadSingleFile(
         task: DownloadTask,
+        onContentLength: ((Long) -> Unit)? = null,
         onBytesRead: ((bytes: Long) -> Unit)? = null,
     ): Boolean = withContext(Dispatchers.IO) {
         // 步骤 1: 生成候选 URL
@@ -453,18 +527,16 @@ object DownloadManager {
                     val isMcappx = url.contains("mcappx.com")
                     val ua = if (isMcappx)
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0"
-                    else "CraftNova/1.0"
+                    else "MD3L/1.4.5"
 
                     // 手动重定向处理（最多 20 次）
                     var currentURI = URI(url)
                     val redirects = mutableListOf<URI>()
 
                     while (true) {
-                        // 请求超时 8 秒。
-                        // 注意：ofInputStream 下该超时仅作用于「接收响应头」阶段，
-                        // 不会中断正在流式传输的大文件 body，因此缩短超时对大文件完全安全。
+                        currentCoroutineContext().ensureActive()
                         val requestBuilder = HttpRequest.newBuilder(currentURI)
-                            .timeout(Duration.ofMillis(8_000))
+                            .timeout(Duration.ofSeconds(15))
                             .header("User-Agent", ua)
                             .header("accept-encoding", "gzip")
                             .GET()
@@ -540,11 +612,20 @@ object DownloadManager {
                         var success = false
                         var moved = false
                         var watchdog: Job? = null
+                        var cancelHandle: DisposableHandle? = null
                         try {
-                            // 处理 Content-Encoding — gzip 解包
+                            val contentLength = response.headers().firstValueAsLong("content-length").orElse(task.size)
+                            if (contentLength > 0L) {
+                                onContentLength?.invoke(contentLength)
+                            }
                             val contentEncoding = response.headers().firstValue("content-encoding")
                                 .map { it.lowercase(Locale.ROOT) }.orElse("")
                             val rawInput = response.body()
+                            cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                                if (cause != null) {
+                                    try { rawInput.close() } catch (_: Throwable) {}
+                                }
+                            }
                             val input: InputStream = if (contentEncoding == "gzip") {
                                 GZIPInputStream(rawInput)
                             } else {
@@ -620,6 +701,7 @@ object DownloadManager {
                             throw e
                         } finally {
                             watchdog?.cancel()
+                            cancelHandle?.dispose()
                             if (!moved) {
                                 try { Files.deleteIfExists(tempFile) } catch (_: IOException) {}
                             }
