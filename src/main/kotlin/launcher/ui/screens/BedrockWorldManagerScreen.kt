@@ -27,11 +27,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import launcher.core.BedrockLaunchEngine
+import launcher.core.BedrockPackAndWorldManager
+import launcher.core.BedrockPackAndWorldManager.ScannedWorldInfo
 import launcher.ui.layout.Navigator
 import java.io.File
-import java.util.zip.ZipEntry
-import java.util.zip.ZipInputStream
-import java.util.zip.ZipOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -39,51 +41,69 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
     val scope = rememberCoroutineScope()
     val isEn = launcher.ui.theme.ThemeState.language == "en"
 
-    data class WorldEntry(
-        val name: String,
-        val dir: File,
-        val sizeBytes: Long,
-        val levelName: String,
-    )
-
-    var worlds by remember { mutableStateOf<List<WorldEntry>>(emptyList()) }
+    var worlds by remember { mutableStateOf<List<ScannedWorldInfo>>(emptyList()) }
+    var searchQuery by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(true) }
     var statusMessage by remember { mutableStateOf("") }
-    var confirmDeleteTarget by remember { mutableStateOf<WorldEntry?>(null) }
-    var exportingWorld by remember { mutableStateOf<String?>(null) }
+    var statusIsError by remember { mutableStateOf(false) }
+    var confirmDeleteTarget by remember { mutableStateOf<ScannedWorldInfo?>(null) }
+    var renameTarget by remember { mutableStateOf<ScannedWorldInfo?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var busyWorldFolder by remember { mutableStateOf<String?>(null) }
 
-    fun resolveWorldsDir(): File? {
-        return try {
-            val minecraftDir = File(versionDir).parentFile?.parentFile?.absolutePath ?: return null
-            val engine = BedrockLaunchEngine()
-            val profile = engine.resolveBedrockVersionComMojang(minecraftDir, versionId)
-            File(profile, "minecraftWorlds")
-        } catch (_: Exception) { null }
+    val vDirFile = remember(versionDir) { File(versionDir) }
+    val minecraftDir = remember(versionDir) { vDirFile.parentFile?.parentFile?.absolutePath.orEmpty() }
+    val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
+
+    fun resolveProfile(): File {
+        val canonical = BedrockPackAndWorldManager.resolveComMojangDir(minecraftDir, versionId, vDirFile)
+        val worldsSub = File(canonical, "minecraftWorlds")
+        if (!worldsSub.isDirectory || worldsSub.listFiles().isNullOrEmpty()) {
+            val junctionTarget = BedrockLaunchEngine().resolveActiveJunctionTarget()
+            if (junctionTarget != null && File(junctionTarget, "minecraftWorlds").listFiles()?.isNotEmpty() == true) {
+                return junctionTarget
+            }
+        }
+        return canonical
     }
 
     fun refresh() {
         isLoading = true
         scope.launch(Dispatchers.IO) {
-            val worldsDir = resolveWorldsDir()
-            val entries = mutableListOf<WorldEntry>()
-            if (worldsDir != null && worldsDir.isDirectory) {
-                worldsDir.listFiles()
-                    ?.filter { it.isDirectory }
-                    ?.sortedBy { it.name.lowercase() }
-                    ?.forEach { dir ->
-                        val size = dir.walkTopDown().sumOf { it.length() }
-                        val levelName = readLevelName(dir) ?: dir.name
-                        entries.add(WorldEntry(dir.name, dir, size, levelName))
-                    }
-            }
+            val scanned = BedrockPackAndWorldManager.scanWorlds(resolveProfile())
             withContext(Dispatchers.Main) {
-                worlds = entries
+                worlds = scanned
                 isLoading = false
             }
         }
     }
 
     LaunchedEffect(versionId) { refresh() }
+
+    val displayedWorlds = remember(worlds, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isBlank()) worlds
+        else worlds.filter {
+            it.levelName.lowercase().contains(q) || it.folderName.lowercase().contains(q)
+        }
+    }
+
+    fun triggerImportWorld() {
+        scope.launch(Dispatchers.IO) {
+            val (msg, isErr, importedCount) = doImportWorlds(
+                versionDir = vDirFile,
+                versionId = versionId,
+                minecraftDir = minecraftDir,
+                comMojang = resolveProfile(),
+                isEn = isEn,
+            )
+            withContext(Dispatchers.Main) {
+                statusMessage = msg
+                statusIsError = isErr
+                if (importedCount > 0) refresh()
+            }
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // 顶部栏
@@ -98,25 +118,39 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(if (isEn) "World Manager" else "地图管理", style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold))
-                Text((if (isEn) "Version: " else "版本: ") + versionId, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    if (isEn) "Version: $versionId  ·  ${worlds.size} worlds (${formatWorldSize(worlds.sumOf { it.sizeBytes })})"
+                    else "版本: $versionId  ·  共 ${worlds.size} 个地图 (${formatWorldSize(worlds.sumOf { it.sizeBytes })})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            FilledTonalButton(
-                onClick = {
-                    scope.launch(Dispatchers.IO) {
-                        val result = doImportWorld(versionDir, versionId)
-                        withContext(Dispatchers.Main) {
-                            statusMessage = result
-                            if ("成功" in result) refresh()
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text(if (isEn) "Search worlds..." else "搜索地图...", style = MaterialTheme.typography.bodySmall) },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(16.dp))
                         }
                     }
                 },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.width(200.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            FilledTonalButton(
+                onClick = { triggerImportWorld() },
                 shape = RoundedCornerShape(12.dp),
             ) {
                 Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text(if (isEn) "Import World" else "导入地图")
+                Text(if (isEn) "Import" else "导入地图")
             }
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(4.dp))
             IconButton(onClick = { refresh() }) {
                 Icon(Icons.Filled.Refresh, contentDescription = "刷新", tint = MaterialTheme.colorScheme.primary)
             }
@@ -126,8 +160,7 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
         if (statusMessage.isNotBlank()) {
             Surface(
                 shape = RoundedCornerShape(8.dp),
-                color = if ("成功" in statusMessage || "✓" in statusMessage)
-                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                color = if (!statusIsError) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
                 else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f),
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -135,8 +168,7 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
                     statusMessage,
                     modifier = Modifier.padding(10.dp),
                     style = MaterialTheme.typography.bodySmall,
-                    color = if ("成功" in statusMessage || "✓" in statusMessage)
-                        MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                    color = if (!statusIsError) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                 )
             }
             Spacer(Modifier.height(8.dp))
@@ -146,7 +178,7 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
-        } else if (worlds.isEmpty()) {
+        } else if (displayedWorlds.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(
@@ -156,23 +188,20 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
                         tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
                     )
                     Spacer(Modifier.height(8.dp))
-                    Text(if (isEn) "No worlds found" else "暂无地图存档", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        if (worlds.isEmpty()) (if (isEn) "No worlds found" else "暂无地图存档")
+                        else (if (isEn) "No matching worlds" else "没有匹配的地图"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Spacer(Modifier.height(8.dp))
                     FilledTonalButton(
-                        onClick = {
-                            scope.launch(Dispatchers.IO) {
-                                val result = doImportWorld(versionDir, versionId)
-                                withContext(Dispatchers.Main) {
-                                    statusMessage = result
-                                    if ("成功" in result) refresh()
-                                }
-                            }
-                        },
+                        onClick = { triggerImportWorld() },
                         shape = RoundedCornerShape(10.dp),
                     ) {
                         Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(if (isEn) "Import World" else "导入地图")
+                        Text(if (isEn) "Import World (.mcworld)" else "导入地图 (.mcworld)")
                     }
                 }
             }
@@ -184,7 +213,7 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxSize().padding(end = 8.dp),
                 ) {
-                    items(worlds, key = { it.name }) { world ->
+                    items(displayedWorlds, key = { it.folderName }) { world ->
                         ElevatedCard(
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
@@ -196,23 +225,16 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                val worldIconBitmap: ImageBitmap? = remember(world.dir.absolutePath) {
-                                    val jpegFile = world.dir.resolve("world_icon.jpeg")
-                                    val pngFile = world.dir.resolve("world_icon.png")
-                                    val iconFile = when {
-                                        jpegFile.exists() -> jpegFile
-                                        pngFile.exists() -> pngFile
-                                        else -> null
-                                    }
-                                    iconFile?.let {
+                                val worldIconBitmap: ImageBitmap? = remember(world.iconFile?.absolutePath) {
+                                    world.iconFile?.let { f ->
                                         runCatching {
-                                            org.jetbrains.skia.Image.makeFromEncoded(it.readBytes()).toComposeImageBitmap()
+                                            org.jetbrains.skia.Image.makeFromEncoded(f.readBytes()).toComposeImageBitmap()
                                         }.getOrNull()
                                     }
                                 }
                                 Box(
                                     modifier = Modifier
-                                        .size(44.dp)
+                                        .size(48.dp)
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(MaterialTheme.colorScheme.secondaryContainer),
                                     contentAlignment = Alignment.Center,
@@ -235,17 +257,34 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
                                 }
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        world.levelName,
-                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            world.levelName,
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        if (world.hasEditor) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                            ) {
+                                                Text(
+                                                    "Editor",
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                )
+                                            }
+                                        }
+                                    }
                                     Text(
                                         buildString {
                                             append(formatWorldSize(world.sizeBytes))
-                                            if (world.name != world.levelName) {
-                                                append("  ·  ${world.name}")
+                                            append("  ·  ${dateFormat.format(Date(world.lastModified))}")
+                                            if (world.folderName != world.levelName) {
+                                                append("  ·  ${world.folderName}")
                                             }
                                         },
                                         style = MaterialTheme.typography.labelSmall,
@@ -254,37 +293,90 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                // 导出按钮
-                                val isExporting = exportingWorld == world.name
+
+                                val isBusy = busyWorldFolder == world.folderName
+                                // 重命名按钮
                                 IconButton(
                                     onClick = {
-                                        if (!isExporting) {
-                                            exportingWorld = world.name
+                                        renameTarget = world
+                                        renameText = world.levelName
+                                    },
+                                    enabled = !isBusy,
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Edit,
+                                        contentDescription = if (isEn) "Rename" else "重命名",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                // 备份到 MD3L 数据目录
+                                IconButton(
+                                    onClick = {
+                                        if (!isBusy) {
+                                            busyWorldFolder = world.folderName
                                             scope.launch(Dispatchers.IO) {
-                                                val result = doExportWorld(world.dir, world.levelName)
+                                                val res = runCatching {
+                                                    BedrockPackAndWorldManager.backupWorldToMd3l(world.dir, world.levelName)
+                                                }
                                                 withContext(Dispatchers.Main) {
-                                                    exportingWorld = null
-                                                    statusMessage = result
+                                                    busyWorldFolder = null
+                                                    res.onSuccess { out ->
+                                                        statusIsError = false
+                                                        statusMessage = if (isEn) "✓ Backed up to ${out.absolutePath}"
+                                                        else "✓ 已备份到 MD3L 存档库: ${out.absolutePath}"
+                                                    }.onFailure { err ->
+                                                        statusIsError = true
+                                                        statusMessage = if (isEn) "Backup failed: ${err.message}" else "备份失败: ${err.message}"
+                                                    }
                                                 }
                                             }
                                         }
                                     },
+                                    enabled = !isBusy,
                                     modifier = Modifier.size(36.dp),
                                 ) {
-                                    if (isExporting) {
+                                    if (isBusy) {
                                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                                     } else {
                                         Icon(
-                                            Icons.Filled.FileUpload,
-                                            contentDescription = "导出为 .mcworld",
-                                            tint = MaterialTheme.colorScheme.primary,
+                                            Icons.Filled.Backup,
+                                            contentDescription = if (isEn) "Backup to MD3L" else "备份到 MD3L",
+                                            tint = MaterialTheme.colorScheme.secondary,
                                             modifier = Modifier.size(18.dp),
                                         )
                                     }
                                 }
+                                // 导出按钮
+                                IconButton(
+                                    onClick = {
+                                        if (!isBusy) {
+                                            busyWorldFolder = world.folderName
+                                            scope.launch(Dispatchers.IO) {
+                                                val (msg, isErr) = doExportWorld(world.dir, world.levelName, isEn)
+                                                withContext(Dispatchers.Main) {
+                                                    busyWorldFolder = null
+                                                    statusMessage = msg
+                                                    statusIsError = isErr
+                                                }
+                                            }
+                                        }
+                                    },
+                                    enabled = !isBusy,
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.FileUpload,
+                                        contentDescription = if (isEn) "Export .mcworld" else "导出为 .mcworld",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                                 // 删除按钮
                                 IconButton(
                                     onClick = { confirmDeleteTarget = world },
+                                    enabled = !isBusy,
                                     modifier = Modifier.size(36.dp),
                                 ) {
                                     Icon(
@@ -306,6 +398,50 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
         }
     }
 
+    // 重命名对话框
+    val renaming = renameTarget
+    if (renaming != null) {
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text(if (isEn) "Rename World" else "重命名地图") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    label = { Text(if (isEn) "World Name" else "地图显示名称") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = renameText.trim().isNotBlank(),
+                    onClick = {
+                        val nextName = renameText.trim()
+                        renameTarget = null
+                        scope.launch(Dispatchers.IO) {
+                            val res = runCatching { BedrockPackAndWorldManager.renameWorld(renaming.dir, nextName) }
+                            withContext(Dispatchers.Main) {
+                                res.onSuccess {
+                                    statusIsError = false
+                                    statusMessage = if (isEn) "✓ Renamed to $nextName" else "✓ 已重命名为「$nextName」"
+                                    refresh()
+                                }.onFailure { err ->
+                                    statusIsError = true
+                                    statusMessage = if (isEn) "Rename failed: ${err.message}" else "重命名失败: ${err.message}"
+                                }
+                            }
+                        }
+                    },
+                ) { Text(if (isEn) "Save" else "保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text(if (isEn) "Cancel" else "取消") }
+            },
+        )
+    }
+
     // 删除确认对话框
     val target = confirmDeleteTarget
     if (target != null) {
@@ -320,6 +456,7 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
                         scope.launch(Dispatchers.IO) {
                             val deleted = target.dir.deleteRecursively()
                             withContext(Dispatchers.Main) {
+                                statusIsError = !deleted
                                 statusMessage = if (deleted) (if (isEn) "Deleted: ${target.levelName}" else "已删除: ${target.levelName}") else (if (isEn) "Delete failed" else "删除失败")
                                 refresh()
                             }
@@ -335,102 +472,89 @@ fun BedrockWorldManagerScreen(versionId: String, versionDir: String) {
     }
 }
 
-private fun doImportWorld(versionDir: String, versionId: String): String {
+private fun doImportWorlds(
+    versionDir: File,
+    versionId: String,
+    minecraftDir: String,
+    comMojang: File,
+    isEn: Boolean,
+): Triple<String, Boolean, Int> {
     return try {
         val chooser = javax.swing.JFileChooser()
-        chooser.dialogTitle = "选择地图文件 (.mcworld)"
+        chooser.dialogTitle = if (isEn) "Select World Files (.mcworld / .mctemplate / .zip)" else "选择地图文件 (.mcworld / .mctemplate / .zip)"
         chooser.isMultiSelectionEnabled = true
         chooser.fileFilter = javax.swing.filechooser.FileNameExtensionFilter(
-            "Minecraft 地图文件", "mcworld", "mctemplate", "zip"
+            "Minecraft 地图文件", "mcworld", "mctemplate", "zip",
         )
-        if (chooser.showOpenDialog(null) != javax.swing.JFileChooser.APPROVE_OPTION) return "已取消"
-        val files = chooser.selectedFiles ?: return "未选择文件"
+        if (chooser.showOpenDialog(null) != javax.swing.JFileChooser.APPROVE_OPTION) {
+            return Triple(if (isEn) "Cancelled" else "已取消", false, 0)
+        }
+        val files = chooser.selectedFiles ?: return Triple(if (isEn) "No file selected" else "未选择文件", false, 0)
 
-        val minecraftDir = File(versionDir).parentFile?.parentFile?.absolutePath
-            ?: return "无法解析 Minecraft 根目录"
-        val engine = BedrockLaunchEngine()
-        val profileDir = engine.resolveBedrockVersionComMojang(minecraftDir, versionId)
-        val worldsDir = File(profileDir, "minecraftWorlds").apply { mkdirs() }
-
-        var success = 0
+        var importedCount = 0
+        val names = mutableListOf<String>()
         val failed = mutableListOf<String>()
         for (f in files) {
             runCatching {
-                val worldName = f.nameWithoutExtension
-                val dest = File(worldsDir, worldName).let { base ->
-                    var candidate = base
-                    var idx = 1
-                    while (candidate.exists()) { candidate = File(worldsDir, "${worldName}_$idx"); idx++ }
-                    candidate
-                }
-                dest.mkdirs()
-                // First pass: detect single top-level wrapper dir (mctemplate pattern)
-                val allEntries = mutableListOf<String>()
-                java.util.zip.ZipFile(f).use { zf -> zf.entries().asSequence().forEach { allEntries += it.name } }
-                val topDirs = allEntries.mapNotNull { it.split('/').firstOrNull()?.takeIf { d -> d.isNotBlank() } }.toSet()
-                val stripPrefix = if (topDirs.size == 1 && allEntries.all { it.startsWith(topDirs.first()) }) topDirs.first() + "/" else ""
-                ZipInputStream(f.inputStream().buffered()).use { zis ->
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        if (!entry.isDirectory) {
-                            val relPath = (if (stripPrefix.isNotEmpty() && entry.name.startsWith(stripPrefix))
-                                entry.name.removePrefix(stripPrefix) else entry.name)
-                                .replace('\\', '/').trimStart('/')
-                            if (relPath.isNotBlank() && !relPath.contains("..")) {
-                                val out = File(dest, relPath)
-                                out.parentFile?.mkdirs()
-                                out.outputStream().use { zis.copyTo(it) }
-                            }
-                        }
-                        zis.closeEntry()
-                        entry = zis.nextEntry
-                    }
-                }
-                success++
+                val res = BedrockPackAndWorldManager.analyzeAndImportArchive(
+                    archiveFile = f,
+                    versionId = versionId,
+                    versionDir = versionDir,
+                    minecraftDir = minecraftDir,
+                    contentTypeHint = "map",
+                )
+                importedCount += res.items.size
+                res.items.forEach { names += it.name }
             }.onFailure { failed.add(f.name) }
         }
-        if (failed.isEmpty()) "✓ 成功导入 $success 个地图"
-        else "部分成功：$success 个成功，${failed.size} 个失败（${failed.joinToString()}）"
-    } catch (e: Exception) { "导入失败: ${e.message}" }
-}
-
-private fun doExportWorld(worldDir: File, levelName: String): String {
-    return try {
-        val safeFileName = levelName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-        val chooser = javax.swing.JFileChooser()
-        chooser.dialogTitle = "导出地图为 .mcworld"
-        chooser.selectedFile = File("${safeFileName}.mcworld")
-        chooser.fileFilter = javax.swing.filechooser.FileNameExtensionFilter("Minecraft 地图文件", "mcworld")
-        if (chooser.showSaveDialog(null) != javax.swing.JFileChooser.APPROVE_OPTION) return "已取消"
-        var dest = chooser.selectedFile ?: return "未选择保存路径"
-        if (!dest.name.endsWith(".mcworld", ignoreCase = true)) dest = File(dest.parent, dest.name + ".mcworld")
-
-        ZipOutputStream(dest.outputStream().buffered()).use { zos ->
-            worldDir.walkTopDown().forEach { file ->
-                if (file.isFile) {
-                    val entryName = worldDir.toPath().relativize(file.toPath()).toString().replace('\\', '/')
-                    zos.putNextEntry(ZipEntry(entryName))
-                    file.inputStream().use { it.copyTo(zos) }
-                    zos.closeEntry()
-                }
-            }
+        if (importedCount > 0) {
+            BedrockLaunchEngine().syncComMojangJunctionsForImport(comMojang, versionId)
         }
-        "✓ 已导出到 ${dest.absolutePath}"
-    } catch (e: Exception) { "导出失败: ${e.message}" }
+        when {
+            failed.isEmpty() -> Triple(
+                if (isEn) "✓ Imported $importedCount world(s): ${names.joinToString()}"
+                else "✓ 成功导入 $importedCount 个地图: ${names.joinToString("、")}",
+                false,
+                importedCount,
+            )
+            importedCount == 0 -> Triple(
+                if (isEn) "Import failed: ${failed.joinToString()}" else "导入失败: ${failed.joinToString()}",
+                true,
+                0,
+            )
+            else -> Triple(
+                if (isEn) "Partial import ($importedCount succeeded, ${failed.size} failed)"
+                else "部分成功：$importedCount 个成功，${failed.size} 个失败（${failed.joinToString()}）",
+                true,
+                importedCount,
+            )
+        }
+    } catch (e: Exception) {
+        Triple(if (isEn) "Import error: ${e.message}" else "导入失败: ${e.message}", true, 0)
+    }
 }
 
-// 尝试从 levelname.txt 读取地图显示名，如不存在则返回 null 
-private fun readLevelName(worldDir: File): String? {
-    val nameFile = File(worldDir, "levelname.txt")
-    if (nameFile.isFile) {
-        val name = runCatching { nameFile.readText(Charsets.UTF_8).trim() }.getOrNull()
-        if (!name.isNullOrBlank()) return name
+private fun doExportWorld(worldDir: File, levelName: String, isEn: Boolean): Pair<String, Boolean> {
+    return try {
+        val safeFileName = levelName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { worldDir.name }
+        val chooser = javax.swing.JFileChooser()
+        chooser.dialogTitle = if (isEn) "Export world as .mcworld" else "导出地图为 .mcworld"
+        chooser.selectedFile = File("$safeFileName.mcworld")
+        chooser.fileFilter = javax.swing.filechooser.FileNameExtensionFilter("Minecraft 地图文件", "mcworld")
+        if (chooser.showSaveDialog(null) != javax.swing.JFileChooser.APPROVE_OPTION) {
+            return (if (isEn) "Cancelled" else "已取消") to false
+        }
+        var dest = chooser.selectedFile ?: return (if (isEn) "No path selected" else "未选择保存路径") to true
+        if (!dest.name.endsWith(".mcworld", ignoreCase = true)) dest = File(dest.parent, "${dest.name}.mcworld")
+        BedrockPackAndWorldManager.exportDirectoryAsZip(worldDir, dest)
+        (if (isEn) "✓ Exported to ${dest.absolutePath}" else "✓ 已导出到 ${dest.absolutePath}") to false
+    } catch (e: Exception) {
+        (if (isEn) "Export failed: ${e.message}" else "导出失败: ${e.message}") to true
     }
-    return null
 }
 
 private fun formatWorldSize(bytes: Long): String = when {
     bytes >= 1_048_576 -> "${"%.1f".format(bytes / 1_048_576.0)} MB"
     bytes >= 1_024 -> "${"%.0f".format(bytes / 1_024.0)} KB"
-    else -> "${bytes} B"
+    else -> "$bytes B"
 }

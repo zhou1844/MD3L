@@ -22,13 +22,30 @@ object BedrockDownloadManager {
 
     enum class WUDownloadSource(val label: String) {
         Auto("自动选择（推荐）"),
-        WuOfficial("Windows Update 官方源"),
-        McAppxMirror("MCAPPX 镜像源"),
         XboxCnAssets1("assets1.xboxlive.cn"),
         XboxCnAssets2("assets2.xboxlive.cn"),
         XboxComAssets1("assets1.xboxlive.com"),
         XboxComAssets2("assets2.xboxlive.com"),
+        XboxComXvcf1("xvcf1.xboxlive.com"),
+        XboxComXvcf2("xvcf2.xboxlive.com"),
+        XboxCnD1("d1.xboxlive.cn"),
+        XboxCnD2("d2.xboxlive.cn"),
+        XboxComD1("d1.xboxlive.com"),
+        XboxComD2("d2.xboxlive.com"),
     }
+
+    private val XBOX_CDN_HOSTS = listOf(
+        "assets1.xboxlive.cn",
+        "assets2.xboxlive.cn",
+        "assets1.xboxlive.com",
+        "assets2.xboxlive.com",
+        "xvcf1.xboxlive.com",
+        "xvcf2.xboxlive.com",
+        "d1.xboxlive.cn",
+        "d2.xboxlive.cn",
+        "d1.xboxlive.com",
+        "d2.xboxlive.com",
+    )
 
     data class WuDownloadTask(
         val version: WUDownloadClient.WUVersion,
@@ -36,21 +53,54 @@ object BedrockDownloadManager {
         val installVersionName: String = version.name,
     )
 
-    fun availableSources(ver: WUDownloadClient.WUVersion): List<WUDownloadSource> {
-        return if (ver.isGdk) {
-            listOf(
-                WUDownloadSource.Auto,
-                WUDownloadSource.XboxCnAssets1,
-                WUDownloadSource.XboxCnAssets2,
-                WUDownloadSource.XboxComAssets1,
-                WUDownloadSource.XboxComAssets2,
-            )
-        } else {
-            listOf(
-                WUDownloadSource.Auto,
-                WUDownloadSource.WuOfficial,
-                WUDownloadSource.McAppxMirror,
-            )
+    fun availableSources(@Suppress("UNUSED_PARAMETER") ver: WUDownloadClient.WUVersion): List<WUDownloadSource> {
+        return listOf(
+            WUDownloadSource.Auto,
+            WUDownloadSource.XboxCnAssets1,
+            WUDownloadSource.XboxCnAssets2,
+            WUDownloadSource.XboxComAssets1,
+            WUDownloadSource.XboxComAssets2,
+            WUDownloadSource.XboxComXvcf1,
+            WUDownloadSource.XboxComXvcf2,
+            WUDownloadSource.XboxCnD1,
+            WUDownloadSource.XboxCnD2,
+            WUDownloadSource.XboxComD1,
+            WUDownloadSource.XboxComD2,
+        )
+    }
+
+    fun getSourceHost(source: WUDownloadSource): String? = when (source) {
+        WUDownloadSource.XboxCnAssets1 -> "assets1.xboxlive.cn"
+        WUDownloadSource.XboxCnAssets2 -> "assets2.xboxlive.cn"
+        WUDownloadSource.XboxComAssets1 -> "assets1.xboxlive.com"
+        WUDownloadSource.XboxComAssets2 -> "assets2.xboxlive.com"
+        WUDownloadSource.XboxComXvcf1 -> "xvcf1.xboxlive.com"
+        WUDownloadSource.XboxComXvcf2 -> "xvcf2.xboxlive.com"
+        WUDownloadSource.XboxCnD1 -> "d1.xboxlive.cn"
+        WUDownloadSource.XboxCnD2 -> "d2.xboxlive.cn"
+        WUDownloadSource.XboxComD1 -> "d1.xboxlive.com"
+        WUDownloadSource.XboxComD2 -> "d2.xboxlive.com"
+        WUDownloadSource.Auto -> null
+    }
+
+    suspend fun pingSourceLatency(source: WUDownloadSource): Long? = withContext(Dispatchers.IO) {
+        val host = getSourceHost(source) ?: return@withContext null
+        try {
+            val start = System.currentTimeMillis()
+            java.net.Socket().use { socket ->
+                socket.connect(java.net.InetSocketAddress(host, 80), 3000)
+            }
+            System.currentTimeMillis() - start
+        } catch (_: Exception) {
+            try {
+                val start = System.currentTimeMillis()
+                java.net.Socket().use { socket ->
+                    socket.connect(java.net.InetSocketAddress(host, 443), 3000)
+                }
+                System.currentTimeMillis() - start
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 
@@ -151,7 +201,7 @@ object BedrockDownloadManager {
             val settings = runBlocking { AppSettings.load() }
             val cacheDir = File(settings.minecraftDir, "bedrock_versions/cache")
             cacheDir.listFiles()?.forEach { file ->
-                if (file.name.contains(version) && (file.name.endsWith(".filepart") || file.name.endsWith(".filepart.parts") || file.name.endsWith(".chunk"))) {
+                if (file.name.contains(version) && (file.name.endsWith(".part") || file.name.endsWith(".filepart") || file.name.endsWith(".filepart.parts") || file.name.endsWith(".chunk"))) {
                     file.delete()
                 }
             }
@@ -246,99 +296,54 @@ object BedrockDownloadManager {
             val cacheDir = File(settings.minecraftDir, "bedrock_versions/cache")
             cacheDir.mkdirs()
 
-            var resolvedFileName = "Minecraft-${ver.name}-${ver.packageType}.${if (ver.isGdk) "msixvc" else "Appx"}"
-            var resolvedUrl = ""
-            var fileSize = -1L
-
-            if (ver.isGdk) {
-                emit(versionKey, "downloading", "正在选择 GDK 下载源...", 0.02f)
-                resolvedUrl = chooseGdkDownloadUrl(ver.downloadUrls, source)
-                    ?: run {
-                                        emit(versionKey, "downloading", "GdkLinks 未收录，正在查询 Xbox 商店...", 0.03f)
-                        resolveGdkUrlFromXboxCatalog(ver.name, ver.isPreview)
-                    }
-                    ?: return@withContext "下载失败: GDK 无下载链接（GdkLinks 和 Xbox 商店均未找到 ${ver.name}）"
-            } else {
-                when (source) {
-                    WUDownloadSource.Auto,
-                    WUDownloadSource.McAppxMirror -> {
-                        emit(versionKey, "downloading", "正在解析 MCAPPX 镜像链接...", 0.02f)
-                        val mcResolved = resolveWuVersionFromMcAppx(ver)
-                        if (mcResolved != null) {
-                            resolvedUrl = mcResolved.downloadUrl
-                            fileSize = mcResolved.fileSize
-                            resolvedFileName = mcResolved.fileName.ifBlank { resolvedFileName }
-                        } else if (ver.uuid.isBlank()) {
-                                emit(versionKey, "error", "该版本 (${ver.name}) 在 MCAPPX 镜像库中未找到精确匹配，且缺少 WU UUID，无法下载", 0f)
-                            return@withContext "下载失败: ${ver.name} 未收录于 MCAPPX 镜像，且缺少 WU UUID。请前往 mcappx.com 手动确认版本是否存在，或选择其他版本。"
-                        }
-                    }
-                    else -> Unit
-                }
-
-                if (resolvedUrl.isBlank()) {
-                    if (ver.uuid.isBlank()) {
-                        emit(versionKey, "error", "该版本 (${ver.name}) 缺少 WU UUID 且 MCAPPX 精确匹配无结果", 0f)
-                        return@withContext "下载失败: ${ver.name} 缺少 WU UUID 且未收录于 MCAPPX 镜像，无法下载"
-                    }
-                    emit(versionKey, "downloading", "正在解析 Appx/UWP 下载链接...", 0.02f)
-                    val wuResult = runCatching { WUDownloadClient.resolveDownloadUrl(ver.uuid) }.getOrNull()
-                    if (wuResult != null) {
-                        resolvedUrl = wuResult.first
-                        fileSize = wuResult.second
-                    } else {
-                        emit(versionKey, "downloading", "WU 已下架，尝试 MCAPPX 最近版本...", 0.03f)
-                        val fallback = resolveWuVersionFromMcAppxFuzzy(ver)
-                        if (fallback != null) {
-                            resolvedUrl = fallback.downloadUrl
-                            fileSize = fallback.fileSize
-                            resolvedFileName = fallback.fileName.ifBlank { resolvedFileName }
-                        } else {
-                            emit(versionKey, "error", "该版本已从 WU 下架且 MCAPPX 无法找到匹配版本", 0f)
-                            return@withContext "下载失败: ${ver.name} 已从 Windows Update 下架，MCAPPX 镜像中也未找到。请尝试附近版本。"
-                        }
-                    }
-                }
+            if (!ver.isGdk) {
+                emit(versionKey, "error", "已停止支持 UWP 版本下载，请选择 GDK / MSIXVC 版本", 0f)
+                return@withContext "下载失败: 已停止支持 UWP 版本下载"
             }
 
-            val targetFile = File(cacheDir, resolvedFileName)
+            val resolvedFileName = "Minecraft-${ver.name}-GDK.msixvc"
+            val fileSize = -1L
 
-            if (targetFile.exists() && targetFile.length() > 10_000_000) {
-                emit(versionKey, "downloading", "缓存命中", 0.95f)
+            emit(versionKey, "downloading", "正在选择最快 GDK 下载源...", 0.02f)
+            val resolvedUrl = chooseGdkDownloadUrl(ver.downloadUrls, source)
+                ?: run {
+                    emit(versionKey, "downloading", "正在查询 Xbox Catalog 获取 GDK 链接...", 0.03f)
+                    resolveGdkUrlFromXboxCatalog(ver.name, ver.isPreview)
+                }
+                ?: return@withContext "下载失败: 未找到 ${ver.name} 的 GDK / MSIXVC 下载链接"
+
+            val targetFile = File(cacheDir, resolvedFileName)
+            val cachedPkg = findValidPackageCache(ver.name, ver.packageType, targetFile, ver.md5)
+
+            if (cachedPkg != null) {
+                emit(versionKey, "downloading", "命中 MD3L 全局包缓存", 0.95f)
             } else {
-                emit(versionKey, "downloading", "正在下载 ${ver.name}...", 0.05f)
-                var ok = WUDownloadClient.downloadFile(resolvedUrl, targetFile, fileSize) { downloaded, total, speedBps ->
+                emit(versionKey, "downloading", "正在自适应多线程下载 ${ver.name}...", 0.05f)
+                val candidateUrls = buildOrderedGdkUrls(
+                    seedUrls = (listOf(resolvedUrl) + ver.downloadUrls).distinct(),
+                    source = source,
+                )
+                val ok = WUDownloadClient.downloadCandidates(
+                    urls = candidateUrls,
+                    dest = targetFile,
+                    expectedSize = fileSize,
+                    expectedMd5 = ver.md5.takeIf { it.isNotBlank() },
+                ) { downloaded, total, speedBps ->
                     val frac = if (total > 0) (downloaded.toFloat() / total).coerceIn(0f, 0.95f) else 0.05f
                     val mb = downloaded / (1024.0 * 1024.0)
                     val totalMb = if (total > 0) " / ${"%.0f".format(total / (1024.0 * 1024.0))} MB" else ""
                     val speed = "${"%.1f".format(speedBps / (1024.0 * 1024.0))} MB/s"
                     emit(versionKey, "downloading", "下载中 ${"%.1f".format(mb)} MB$totalMb · $speed", frac)
                 }
-                if (!ok && ver.isGdk && source != WUDownloadSource.Auto) {
-                    val autoUrl = chooseGdkDownloadUrl(ver.downloadUrls, WUDownloadSource.Auto)
-                    if (!autoUrl.isNullOrBlank() && autoUrl != resolvedUrl) {
-                        emit(versionKey, "downloading", "当前源不可用，回退自动源重试...", 0.08f)
-                        ok = WUDownloadClient.downloadFile(autoUrl, targetFile, fileSize) { downloaded, total, speedBps ->
-                            val frac = if (total > 0) (downloaded.toFloat() / total).coerceIn(0f, 0.95f) else 0.05f
-                            val mb = downloaded / (1024.0 * 1024.0)
-                            val totalMb = if (total > 0) " / ${"%.0f".format(total / (1024.0 * 1024.0))} MB" else ""
-                            val speed = "${"%.1f".format(speedBps / (1024.0 * 1024.0))} MB/s"
-                            emit(versionKey, "downloading", "重试下载 ${"%.1f".format(mb)} MB$totalMb · $speed", frac)
-                        }
-                    }
-                }
                 if (!isActive) throw CancellationException("基岩版下载已暂停")
                 if (!ok) {
                     emit(versionKey, "error", "下载失败", 0f)
                     return@withContext "下载失败"
                 }
+                recordPackageCache(ver.name, ver.packageType, targetFile, ver.md5)
             }
 
-            if (ver.isGdk) {
-                return@withContext installGdk(targetFile, effectiveInstallName, versionKey, settings)
-            }
-
-            installLocalFile(targetFile, effectiveInstallName, versionKey, settings)
+            return@withContext installGdk(targetFile, effectiveInstallName, versionKey, settings)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -348,39 +353,69 @@ object BedrockDownloadManager {
         }
     }
 
-    private suspend fun resolveWuVersionFromMcAppx(ver: WUDownloadClient.WUVersion): McAppxClient.BedrockVersion? {
-        return runCatching {
-            val list = McAppxClient.fetchVersions()
-            fun normalizeVersion(v: String): List<Int> = v.split(".").mapNotNull { it.toIntOrNull() }
-            fun exactMatch(a: String, b: String): Boolean {
-                val aa = normalizeVersion(a)
-                val bb = normalizeVersion(b)
-                if (aa == bb) return true
-                val maxLen = maxOf(aa.size, bb.size)
-                val pa = aa + List(maxLen - aa.size) { 0 }
-                val pb = bb + List(maxLen - bb.size) { 0 }
-                return pa == pb
+    private fun buildOrderedGdkUrls(seedUrls: List<String>, source: WUDownloadSource): List<String> {
+        val preferredHost = getSourceHost(source)
+        val expanded = LinkedHashSet<String>()
+        if (preferredHost != null) {
+            chooseGdkDownloadUrl(seedUrls, source)?.let { expanded.add(it) }
+        }
+        val pathSeeds = seedUrls.mapNotNull { u ->
+            runCatching {
+                val uri = URI(u)
+                if ("xboxlive." in (uri.host ?: "")) uri else null
+            }.getOrNull()
+        }
+        for (uri in pathSeeds) {
+            for (host in XBOX_CDN_HOSTS) {
+                runCatching {
+                    URI(uri.scheme ?: "http", uri.userInfo, host, uri.port, uri.path, uri.query, uri.fragment).toString()
+                }.getOrNull()?.let { expanded.add(it) }
             }
-            val matched = list.firstOrNull { exactMatch(it.version, ver.name) && it.isPreview == ver.isPreview }
-                ?: list.firstOrNull { exactMatch(it.version, ver.name) }
-                ?: return@runCatching null
-            McAppxClient.resolveDownloadUrl(matched)
-        }.getOrNull()
+        }
+        expanded.addAll(seedUrls)
+        return expanded.toList()
     }
 
-    private suspend fun resolveWuVersionFromMcAppxFuzzy(ver: WUDownloadClient.WUVersion): McAppxClient.BedrockVersion? {
-        return runCatching {
-            val list = McAppxClient.fetchVersions().filter { it.isPreview == ver.isPreview }
-            if (list.isEmpty()) return@runCatching null
-            fun toNum(v: String): Long {
-                val parts = v.split(".").mapNotNull { it.toIntOrNull() }
-                return parts.take(4).foldIndexed(0L) { i, acc, n -> acc + n.toLong() * (1_000_000L shl ((3 - i) * 20)) }
+    private fun packageCacheIndexFile(): File {
+        val dir = File(LauncherDirs.dataDir, "cache")
+        dir.mkdirs()
+        return File(dir, "bedrock_package_cache.json")
+    }
+
+    private fun findValidPackageCache(version: String, packageType: String, targetFile: File, expectedMd5: String): File? {
+        if (targetFile.exists() && targetFile.length() > 10_000_000L) {
+            if (expectedMd5.isBlank() || BedrockAdaptiveDownloader.verifyMd5(targetFile, expectedMd5)) {
+                return targetFile
             }
-            val target = toNum(ver.name)
-            val nearest = list.minByOrNull { kotlin.math.abs(toNum(it.version) - target) }
-                ?: return@runCatching null
-            McAppxClient.resolveDownloadUrl(nearest)
-        }.getOrNull()
+            targetFile.delete()
+        }
+        val idxFile = packageCacheIndexFile()
+        if (!idxFile.exists()) return null
+        val key = "${version}_$packageType"
+        val line = runCatching {
+            idxFile.readLines(Charsets.UTF_8).firstOrNull { it.startsWith("$key|") }
+        }.getOrNull() ?: return null
+        val parts = line.split("|")
+        val path = parts.getOrNull(1) ?: return null
+        val file = File(path)
+        if (!file.exists() || file.length() <= 10_000_000L) return null
+        val md5ToCheck = expectedMd5.ifBlank { parts.getOrNull(2).orEmpty() }
+        if (md5ToCheck.isNotBlank() && !BedrockAdaptiveDownloader.verifyMd5(file, md5ToCheck)) return null
+        if (file.absolutePath != targetFile.absolutePath) {
+            runCatching { file.copyTo(targetFile, overwrite = true) }
+        }
+        return targetFile
+    }
+
+    private fun recordPackageCache(version: String, packageType: String, file: File, md5: String) {
+        if (!file.exists() || file.length() <= 0L) return
+        runCatching {
+            val idxFile = packageCacheIndexFile()
+            val key = "${version}_$packageType"
+            val existing = if (idxFile.exists()) idxFile.readLines(Charsets.UTF_8).filterNot { it.startsWith("$key|") } else emptyList()
+            val updated = existing + "$key|${file.absolutePath}|$md5|${file.length()}"
+            idxFile.writeText(updated.joinToString("\n"), Charsets.UTF_8)
+        }
     }
 
     private fun chooseGdkDownloadUrl(urls: List<String>, source: WUDownloadSource): String? {
@@ -394,47 +429,40 @@ object BedrockDownloadManager {
             }.getOrNull() ?: urls.firstOrNull()
         }
 
-        return when (source) {
-            WUDownloadSource.XboxCnAssets1 -> pickByHost("assets1.xboxlive.cn")
-            WUDownloadSource.XboxCnAssets2 -> pickByHost("assets2.xboxlive.cn")
-            WUDownloadSource.XboxComAssets1 -> pickByHost("assets1.xboxlive.com")
-            WUDownloadSource.XboxComAssets2 -> pickByHost("assets2.xboxlive.com")
-            WUDownloadSource.WuOfficial,
-            WUDownloadSource.McAppxMirror,
-            WUDownloadSource.Auto -> pickFastestGdkUrl(urls)
+        val host = getSourceHost(source)
+        return if (host != null) {
+            pickByHost(host)
+        } else {
+            pickFastestGdkUrl(urls)
         }
     }
 
     private fun pickFastestGdkUrl(urls: List<String>): String? {
         if (urls.isEmpty()) return null
-        if (urls.size == 1) return urls.first()
-
-        val candidates = (
-            urls.filter { "xboxlive.cn" in it } +
-            urls.filter { "xboxlive.com" in it } +
-            urls
-        ).distinct().take(4)
+        val allExpanded = linkedSetOf<String>()
+        allExpanded.addAll(urls)
+        urls.firstOrNull { "xboxlive." in it }?.let { seed ->
+            runCatching {
+                val uri = URI(seed)
+                XBOX_CDN_HOSTS.forEach { host ->
+                    allExpanded.add(URI(uri.scheme ?: "http", uri.userInfo, host, uri.port, uri.path, uri.query, uri.fragment).toString())
+                }
+            }
+        }
+        val candidates = allExpanded.take(10)
+        if (candidates.size == 1) return candidates.first()
 
         data class Probe(val url: String, val ms: Long)
         val results = java.util.concurrent.CopyOnWriteArrayList<Probe>()
         val threads = candidates.map { url ->
             Thread {
-                val start = System.currentTimeMillis()
-                runCatching {
-                    val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-                    conn.requestMethod = "HEAD"
-                    conn.connectTimeout = 5_000
-                    conn.readTimeout = 5_000
-                    conn.instanceFollowRedirects = true
-                    val code = conn.responseCode
-                    conn.disconnect()
-                    if (code in 200..299 || code == 206) {
-                        results.add(Probe(url, System.currentTimeMillis() - start))
-                    }
+                val ms = BedrockAdaptiveDownloader.measureLatencyMs(url, timeoutSec = 4)
+                if (ms < Long.MAX_VALUE) {
+                    results.add(Probe(url, ms))
                 }
             }.also { it.isDaemon = true; it.start() }
         }
-        threads.forEach { it.join(6_000) }
+        threads.forEach { it.join(4_500) }
 
         return results.minByOrNull { it.ms }?.url
             ?: candidates.firstOrNull { "xboxlive.cn" in it }
@@ -449,18 +477,9 @@ object BedrockDownloadManager {
         )
         for (apiUrl in candidates) {
             runCatching {
-                val proc = ProcessBuilder(
-                    "curl.exe", "-sL",
-                    "--connect-timeout", "15", "--max-time", "30",
-                    "-H", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                    apiUrl,
-                ).redirectErrorStream(true).start()
-                val json = proc.inputStream.bufferedReader().readText()
-                proc.waitFor(35, java.util.concurrent.TimeUnit.SECONDS)
+                val json = BedrockAdaptiveDownloader.fetchText(apiUrl, timeoutSec = 15)
                 if (json.length < 100) return@runCatching null
 
-                // 从 JSON 里找 PackageDownloadUris 下的 msixvc/msixbundle URL
-                // 优先匹配版本号，再 fallback 到任意 msixvc
                 val urlRegex = Regex(""""Uri"\s*:\s*"(https?://[^"]+\.msixvc[^"]*)"""", RegexOption.IGNORE_CASE)
                 val allUrls = urlRegex.findAll(json).map { it.groupValues[1] }.toList()
                 val versionMatch = allUrls.firstOrNull { versionName in it }
@@ -681,6 +700,32 @@ object BedrockDownloadManager {
             "version=$version\nsource=${file.absolutePath}\ninstalledAt=${System.currentTimeMillis()}\n",
             Charsets.UTF_8,
         )
+        val cfgDir = File(versionDir, "config/md3l")
+        cfgDir.mkdirs()
+        val cfgFile = File(cfgDir, "config.json")
+        if (!cfgFile.exists()) {
+            val isGdk = file.extension.equals("msixvc", ignoreCase = true) ||
+                version.split(".").let { parts ->
+                    val p0 = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                    val p1 = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                    val p2 = parts.getOrNull(2)?.toIntOrNull() ?: 0
+                    p0 > 1 || (p0 == 1 && (p1 > 21 || (p1 == 21 && p2 >= 120)))
+                }
+            val cfgJson = """
+{
+  "Version": "$version",
+  "VersionName": "$version",
+  "BuildType": "${if (isGdk) "GDK" else "UWP"}",
+  "VersionType": "Release",
+  "BodyFile": "Minecraft.Windows.exe",
+  "IsVersionIsolated": false,
+  "IsEditModel": false,
+  "IsModes": false,
+  "OtherCommand": ""
+}
+            """.trimIndent()
+            cfgFile.writeText(cfgJson, Charsets.UTF_8)
+        }
     }
 
     private fun ensureFrameworkDeps(versionKey: String) {

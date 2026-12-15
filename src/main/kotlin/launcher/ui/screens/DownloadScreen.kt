@@ -729,14 +729,13 @@ private fun BedrockDownloadContent() {
             BedrockSubTab.Release -> v.isRelease
             BedrockSubTab.Preview -> v.isPreview
         }
-        // GDK 版本（>=1.21.120.21）没有 UWP 包，过滤掉错误条目
-        val validPackage = !(v.isUwp && v.isGdkByVersion)
-        matchesSearch && matchesTab && validPackage
+        // 只保留 GDK / MSIXVC 版本，移除一切 UWP 版本
+        v.isGdk && matchesSearch && matchesTab
     }.sortedWith(
         compareByDescending<WUDownloadClient.WUVersion> {
             it.name.split(".").joinToString("") { part -> part.padStart(6, '0') }
         }.thenBy {
-            if (it.isGdk) 0 else 1
+            if (it.isRelease) 0 else 1
         }
     )
 

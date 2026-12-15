@@ -3,12 +3,13 @@ package launcher.core
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 统一下载/安装任务中心。
  *
- * 把 Java 版本下载、Bedrock 下载、加载器安装等事件汇总到一个列表，
- * 供全局悬浮球和下载管理页面使用。
+ * 把 Java 版本下载、Bedrock 下载、资源下载、加载器安装等事件汇总到一个列表，
+ * 供全局悬浮球和下载管理页面使用；保证被关闭/取消的任务不会因异步回调重新弹出。
  */
 object DownloadHub {
 
@@ -28,16 +29,16 @@ object DownloadHub {
     private val _tasks = MutableStateFlow<List<HubTask>>(emptyList())
     val tasks: StateFlow<List<HubTask>> = _tasks.asStateFlow()
 
-    private val pauseActions = java.util.concurrent.ConcurrentHashMap<String, () -> Unit>()
-    private val resumeActions = java.util.concurrent.ConcurrentHashMap<String, () -> Unit>()
-    private val closeActions = java.util.concurrent.ConcurrentHashMap<String, () -> Unit>()
-    private val hiddenTasks = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val pauseActions = ConcurrentHashMap<String, () -> Unit>()
+    private val resumeActions = ConcurrentHashMap<String, () -> Unit>()
+    private val closeActions = ConcurrentHashMap<String, () -> Unit>()
+    private val hiddenTasks = ConcurrentHashMap.newKeySet<String>()
+    private val cancelledTasks = ConcurrentHashMap.newKeySet<String>()
+    private val pausedTasks = ConcurrentHashMap.newKeySet<String>()
 
-    // 活跃任务数 
     val activeCount: Int
         get() = _tasks.value.count { it.status == TaskStatus.Running }
 
-    // 全局平均进度 0..1 
     val overallFraction: Float
         get() {
             val running = _tasks.value.filter { it.status == TaskStatus.Running }
@@ -45,23 +46,43 @@ object DownloadHub {
             else running.map { it.fraction }.average().toFloat()
         }
 
+    fun isCancelled(id: String): Boolean = id in cancelledTasks
+
+    fun isPaused(id: String): Boolean = id in pausedTasks
+
+    fun hasPauseResume(id: String): Boolean = pauseActions.containsKey(id) || resumeActions.containsKey(id)
+
+    /**
+     * 显式开始或恢复一个任务前清除取消/隐藏标记，确保仅由用户显式触发时才可恢复。
+     */
+    fun prepareTask(id: String) {
+        cancelledTasks.remove(id)
+        hiddenTasks.remove(id)
+        pausedTasks.remove(id)
+    }
+
     fun upsert(task: HubTask) {
-        if (task.id in hiddenTasks) {
-            if (task.status == TaskStatus.Running) hiddenTasks.remove(task.id) else return
+        if (task.id in cancelledTasks || task.id in hiddenTasks) {
+            return
+        }
+        if (task.id in pausedTasks && task.status == TaskStatus.Running) {
+            return
         }
         val cur = _tasks.value.toMutableList()
         val idx = cur.indexOfFirst { it.id == task.id }
         if (idx >= 0) cur[idx] = task else cur.add(0, task)
         _tasks.value = cur
-        if (task.status != TaskStatus.Running && task.status != TaskStatus.Paused) {
+        if (task.status == TaskStatus.Done || task.status == TaskStatus.Error) {
+            pausedTasks.remove(task.id)
             pauseActions.remove(task.id)
             resumeActions.remove(task.id)
-            closeActions.remove(task.id)
         }
     }
 
     fun remove(id: String) {
         hiddenTasks.add(id)
+        cancelledTasks.add(id)
+        pausedTasks.remove(id)
         _tasks.value = _tasks.value.filter { it.id != id }
         pauseActions.remove(id)
         resumeActions.remove(id)
@@ -69,26 +90,35 @@ object DownloadHub {
     }
 
     fun registerControls(id: String, onPause: (() -> Unit)? = null, onResume: (() -> Unit)? = null, onClose: (() -> Unit)? = null) {
+        if (id in cancelledTasks) return
         if (onPause != null) pauseActions[id] = onPause
         if (onResume != null) resumeActions[id] = onResume
         if (onClose != null) closeActions[id] = onClose
     }
 
     fun pause(id: String) {
+        pausedTasks.add(id)
         pauseActions[id]?.invoke()
     }
 
     fun resume(id: String) {
+        if (id in cancelledTasks) return
+        pausedTasks.remove(id)
         resumeActions[id]?.invoke()
     }
 
     fun close(id: String) {
-        closeActions[id]?.invoke()
-            ?: remove(id)
+        cancelledTasks.add(id)
+        hiddenTasks.add(id)
+        pausedTasks.remove(id)
+        _tasks.value = _tasks.value.filter { it.id != id }
+        val action = closeActions.remove(id)
+        pauseActions.remove(id)
+        resumeActions.remove(id)
+        action?.invoke()
     }
 
-    // 清除已完成/错误的任务 
     fun clearFinished() {
-        _tasks.value = _tasks.value.filter { it.status == TaskStatus.Running }
+        _tasks.value = _tasks.value.filter { it.status == TaskStatus.Running || it.status == TaskStatus.Paused }
     }
 }

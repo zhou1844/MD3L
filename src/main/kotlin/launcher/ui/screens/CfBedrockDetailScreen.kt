@@ -388,67 +388,49 @@ fun CfBedrockDetailScreen(project: CfBedrockProject) {
                                                     return@launch
                                                 }
                                                 downloadingId = representativeId
-                                                statusMessage = ""
-                                                val settings = AppSettings.load()
-                                                val engine = BedrockLaunchEngine()
-                                                val comMojangDir: File? = if (settings.minecraftDir.isNotBlank()) {
-                                                    withContext(Dispatchers.IO) {
-                                                        val verId = selectedTargetVersion?.id ?: localVersions.firstOrNull()?.id
-                                                        if (verId != null) engine.resolveActiveComMojangPublic(settings.minecraftDir, verId) else null
-                                                    }
-                                                } else null
-                                                val tmpDir = File(System.getProperty("java.io.tmpdir"), "md3l_cf_dl").also { it.mkdirs() }
-                                                val versionHint = selectedTargetVersion?.let { " → ${it.id}" } ?: ""
-                                                var pendingCount = filesToDownload.size
-                                                var successCount = 0
+                                                val settings = withContext(Dispatchers.IO) { AppSettings.load() }
+                                                val targetVer = selectedTargetVersion
+                                                    ?: localVersions.firstOrNull()
+                                                    ?: withContext(Dispatchers.IO) { BedrockPackAndWorldManager.resolveDefaultBedrockInstance(settings.minecraftDir) }
+                                                val versionHint = targetVer?.let { " → ${it.id}" } ?: ""
+                                                statusMessage = "正在解析依赖并加入下载队列$versionHint…"
 
-                                                for (dlFile in filesToDownload) {
-                                                    if (dlFile.downloadUrl.isBlank()) { pendingCount--; continue }
-                                                    val dlName = dlFile.fileName.ifBlank { "${project.slug}.mcpack" }
-                                                    val dlExt = dlName.substringAfterLast('.', "").lowercase()
-                                                    val isInjectable = dlExt in listOf("mcaddon", "mcpack", "zip")
-                                                    val dest = File(tmpDir, dlName)
-                                                    val capturedMojang = comMojangDir
-                                                    ResourceDownloadManager.launch(
-                                                        name = dlName,
-                                                        url = dlFile.downloadUrl,
-                                                        dest = dest,
-                                                        size = dlFile.fileSize,
-                                                    ) { ok, finishedFile ->
-                                                        scope.launch {
-                                                            if (ok && capturedMojang != null) {
-                                                                withContext(Dispatchers.IO) {
-                                                                    runCatching {
-                                                                        if (isInjectable) {
-                                                                            engine.injectAddon(finishedFile.absolutePath, capturedMojang)
-                                                                        } else {
-                                                                            val targetDir = when {
-                                                                                dlName.startsWith("[RP]") -> File(capturedMojang, "resource_packs")
-                                                                                dlName.startsWith("[BP]") -> File(capturedMojang, "behavior_packs")
-                                                                                project.contentType == "texture_pack" -> File(capturedMojang, "resource_packs")
-                                                                                project.contentType == "map" -> File(capturedMojang, "minecraftWorlds")
-                                                                                else -> File(capturedMojang, "behavior_packs")
-                                                                            }
-                                                                            targetDir.mkdirs()
-                                                                            finishedFile.copyTo(File(targetDir, dlName), overwrite = true)
-                                                                        }
-                                                                        finishedFile.delete()
-                                                                        successCount++
-                                                                    }.onFailure { e -> statusMessage = "安装失败: ${e.message}" }
+                                                val queueEntries = withContext(Dispatchers.IO) {
+                                                    val depFiles = mutableListOf<CfBedrockFile>()
+                                                    for (f in filesToDownload) {
+                                                        runCatching { BedrockResourceApi.getRequiredDependencyFiles(f) }
+                                                            .getOrDefault(emptyList())
+                                                            .forEach { (_, dep) ->
+                                                                if (dep.downloadUrl.isNotBlank() && depFiles.none { it.fileId == dep.fileId }) {
+                                                                    depFiles += dep
                                                                 }
-                                                            } else if (!ok) {
-                                                                statusMessage = "下载失败，请重试"
                                                             }
-                                                            pendingCount--
-                                                            if (pendingCount <= 0) {
-                                                                if (successCount > 0) statusMessage = "已安装 $successCount 个文件$versionHint"
-                                                                downloadingId = null
-                                                            }
-                                                        }
                                                     }
+                                                    (depFiles + filesToDownload)
+                                                        .filter { it.downloadUrl.isNotBlank() }
+                                                        .map { dlFile ->
+                                                            ResourceDownloadManager.BedrockPackageEntry(
+                                                                url = dlFile.downloadUrl,
+                                                                fileName = dlFile.fileName.ifBlank { "${project.slug}_${dlFile.fileId}.mcaddon" },
+                                                            )
+                                                        }
                                                 }
-                                                statusMessage = "正在下载${if (filesToDownload.size > 1) " ${filesToDownload.size} 个文件" else ""}$versionHint"
-                                                downloadingId = null
+                                                ResourceDownloadManager.enqueueBedrockPackage(
+                                                    taskName = project.name,
+                                                    files = queueEntries,
+                                                    contentType = project.contentType,
+                                                    targetVersion = targetVer,
+                                                    minecraftDir = settings.minecraftDir,
+                                                    onComplete = { res ->
+                                                        scope.launch {
+                                                            downloadingId = null
+                                                            statusMessage = res.fold(
+                                                                onSuccess = { it },
+                                                                onFailure = { "下载/导入失败: ${it.message}" },
+                                                            )
+                                                        }
+                                                    },
+                                                )
                                             }
                                         },
                                         shape = RoundedCornerShape(14.dp),

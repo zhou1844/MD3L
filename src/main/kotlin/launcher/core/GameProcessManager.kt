@@ -46,7 +46,7 @@ object GameProcessManager {
             edition = edition,
         )
         _statusMessage.value = "游戏运行中: $versionId"
-        _launchProgress.value = 85
+        _launchProgress.value = 97
 
         
         monitorJob?.cancel()
@@ -55,9 +55,9 @@ object GameProcessManager {
             val lastLines = mutableListOf<String>()
             val outputLog = logFile
             val windowJob = launch(Dispatchers.IO) {
-                repeat(12) {
-                    delay(250)
-                    if (_launchProgress.value < 98) _launchProgress.value = (_launchProgress.value + 1).coerceAtMost(98)
+                repeat(3) {
+                    delay(200)
+                    if (_launchProgress.value < 99) _launchProgress.value = (_launchProgress.value + 1).coerceAtMost(99)
                 }
                 if (_activeProcess.value == process) {
                     _launchProgress.value = 100

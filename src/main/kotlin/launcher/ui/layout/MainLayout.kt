@@ -637,6 +637,9 @@ private fun ScreenContent(route: Route) {
         is Route.DownloadManager -> DownloadManagerScreen()
         is Route.BedrockPackManager -> BedrockPackManagerScreen(route.versionId, route.versionDir, route.packType)
         is Route.BedrockWorldManager -> BedrockWorldManagerScreen(route.versionId, route.versionDir)
+        is Route.BedrockModManager -> BedrockModManagerScreen(route.versionId, route.versionDir)
+        is Route.LeviModDetail -> LeviModDetailScreen(route.mod)
+        is Route.DllModDetail -> DllModDetailScreen(route.mod)
         is Route.JavaModManager -> JavaModManagerScreen(route.versionId, route.versionDir)
         is Route.Log -> LogScreen()
     }

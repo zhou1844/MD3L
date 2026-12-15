@@ -5,6 +5,7 @@ import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollbarAdapter
@@ -26,10 +27,10 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import launcher.core.BedrockLaunchEngine
+import launcher.core.BedrockPackAndWorldManager
+import launcher.core.BedrockPackAndWorldManager.BedrockPackKind
+import launcher.core.BedrockPackAndWorldManager.ScannedPackInfo
 import launcher.ui.layout.Navigator
 import java.io.File
 
@@ -38,63 +39,105 @@ import java.io.File
 fun BedrockPackManagerScreen(versionId: String, versionDir: String, packType: String) {
     val scope = rememberCoroutineScope()
     val isEn = launcher.ui.theme.ThemeState.language == "en"
-    val title = if (isEn) when (packType) { "behavior_packs" -> "Behavior Packs"; "addon" -> "Addon Manager"; else -> "Resource Packs" } else when (packType) { "behavior_packs" -> "行为包管理"; "addon" -> "Addon 管理"; else -> "资源包管理" }
-    val packLabel = if (isEn) when (packType) { "behavior_packs" -> "behavior pack"; "addon" -> "addon"; else -> "resource pack" } else when (packType) { "behavior_packs" -> "行为包"; "addon" -> "Addon"; else -> "资源包" }
 
-    data class PackEntry(val name: String, val displayName: String, val dir: File, val sizeBytes: Long, val sourceFolder: String = "")
+    val initialFilter: BedrockPackKind? = remember(packType) {
+        when (packType) {
+            "behavior_packs" -> BedrockPackKind.Behavior
+            "resource_packs" -> BedrockPackKind.Resource
+            "skin_packs" -> BedrockPackKind.Skin
+            "world_templates" -> BedrockPackKind.WorldTemplate
+            else -> null
+        }
+    }
 
-    var packs by remember { mutableStateOf<List<PackEntry>>(emptyList()) }
+    var activeFilter by remember(packType) { mutableStateOf<BedrockPackKind?>(initialFilter) }
+    var searchQuery by remember { mutableStateOf("") }
+    var packs by remember { mutableStateOf<List<ScannedPackInfo>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
     var statusMessage by remember { mutableStateOf("") }
-    var confirmDeleteTarget by remember { mutableStateOf<PackEntry?>(null) }
+    var statusIsError by remember { mutableStateOf(false) }
+    var confirmDeleteTarget by remember { mutableStateOf<ScannedPackInfo?>(null) }
+    var exportingPackPath by remember { mutableStateOf<String?>(null) }
 
-    fun resolveProfileDir(): File? {
-        return try {
-            val minecraftDir = File(versionDir).parentFile?.parentFile?.absolutePath ?: return null
-            val engine = BedrockLaunchEngine()
-            val profile = engine.resolveBedrockVersionComMojang(minecraftDir, versionId)
-            // 如果版本隔离目录为空，回退到当前 junction 实际指向的路径
-            if (!profile.isDirectory || profile.listFiles().isNullOrEmpty()) {
-                val junctionTarget = engine.resolveActiveJunctionTarget()
-                if (junctionTarget != null) {
-                    return junctionTarget
-                }
+    val vDirFile = remember(versionDir) { File(versionDir) }
+    val minecraftDir = remember(versionDir) { vDirFile.parentFile?.parentFile?.absolutePath.orEmpty() }
+
+    fun resolveProfileDir(): File {
+        val canonical = BedrockPackAndWorldManager.resolveComMojangDir(minecraftDir, versionId, vDirFile)
+        val hasAny = listOf("behavior_packs", "resource_packs", "skin_packs", "world_templates")
+            .any { File(canonical, it).listFiles()?.isNotEmpty() == true }
+        if (!hasAny) {
+            val junctionTarget = BedrockLaunchEngine().resolveActiveJunctionTarget()
+            if (junctionTarget != null && junctionTarget.isDirectory) {
+                val junctionHasAny = listOf("behavior_packs", "resource_packs", "skin_packs", "world_templates")
+                    .any { File(junctionTarget, it).listFiles()?.isNotEmpty() == true }
+                if (junctionHasAny) return junctionTarget
             }
-            profile
-        } catch (_: Exception) { null }
+        }
+        return canonical
     }
 
     fun refresh() {
         isLoading = true
         scope.launch(Dispatchers.IO) {
-            val profileDir = resolveProfileDir()
-            val entries = mutableListOf<PackEntry>()
-            if (profileDir != null) {
-                val dirs = if (packType == "addon") {
-                    listOf("behavior_packs" to profileDir.resolve("behavior_packs"),
-                           "resource_packs" to profileDir.resolve("resource_packs"))
-                } else {
-                    listOf(packType to profileDir.resolve(packType))
-                }
-                for ((folderName, dir) in dirs) {
-                    if (!dir.isDirectory) continue
-                    dir.listFiles()?.filter { it.isDirectory || it.isFile }
-                        ?.sortedBy { it.name.lowercase() }
-                        ?.forEach { f ->
-                            val size = if (f.isDirectory) f.walkTopDown().sumOf { it.length() } else f.length()
-                            val displayName = readPackDisplayName(f) ?: f.name
-                            entries.add(PackEntry(f.name, displayName, f, size, folderName))
-                        }
-                }
-            }
+            val comMojang = resolveProfileDir()
+            val scanned = BedrockPackAndWorldManager.scanPacks(comMojang, kindFilter = null)
             withContext(Dispatchers.Main) {
-                packs = entries
+                packs = scanned
                 isLoading = false
             }
         }
     }
 
     LaunchedEffect(versionId, packType) { refresh() }
+
+    val displayedPacks = remember(packs, activeFilter, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        packs.filter { p ->
+            (activeFilter == null || p.kind == activeFilter) &&
+                (q.isBlank() ||
+                    p.displayName.lowercase().contains(q) ||
+                    p.description.lowercase().contains(q) ||
+                    p.folderName.lowercase().contains(q) ||
+                    p.uuid.lowercase().contains(q))
+        }
+    }
+
+    val title = if (isEn) {
+        when (activeFilter) {
+            BedrockPackKind.Behavior -> "Behavior Packs"
+            BedrockPackKind.Resource -> "Resource Packs"
+            BedrockPackKind.Skin -> "Skin Packs"
+            BedrockPackKind.WorldTemplate -> "World Templates"
+            else -> "Addon & Pack Manager"
+        }
+    } else {
+        when (activeFilter) {
+            BedrockPackKind.Behavior -> "行为包管理"
+            BedrockPackKind.Resource -> "资源包管理"
+            BedrockPackKind.Skin -> "皮肤包管理"
+            BedrockPackKind.WorldTemplate -> "世界模板管理"
+            else -> "Addon 与资源包管理"
+        }
+    }
+
+    fun triggerImport() {
+        scope.launch(Dispatchers.IO) {
+            val (msg, isErr, importedCount) = doSmartImportPacks(
+                versionDir = vDirFile,
+                versionId = versionId,
+                minecraftDir = minecraftDir,
+                comMojang = resolveProfileDir(),
+                kindHint = activeFilter,
+                isEn = isEn,
+            )
+            withContext(Dispatchers.Main) {
+                statusMessage = msg
+                statusIsError = isErr
+                if (importedCount > 0) refresh()
+            }
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // 顶部栏
@@ -109,35 +152,79 @@ fun BedrockPackManagerScreen(versionId: String, versionDir: String, packType: St
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold))
-                Text((if (isEn) "Version: " else "版本: ") + versionId, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    (if (isEn) "Version: $versionId  ·  ${displayedPacks.size}/${packs.size} packs"
+                    else "版本: $versionId  ·  显示 ${displayedPacks.size}/${packs.size} 项"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
             FilledTonalButton(
-                onClick = {
-                    scope.launch(Dispatchers.IO) {
-                        val result = doImportPack(versionDir, versionId, packType, packLabel)
-                        withContext(Dispatchers.Main) {
-                            statusMessage = result
-                            if ("成功" in result) refresh()
-                        }
-                    }
-                },
+                onClick = { triggerImport() },
                 shape = RoundedCornerShape(12.dp),
             ) {
                 Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text(if (isEn) "Import" else "导入")
+                Text(if (isEn) "Smart Import" else "智能导入")
             }
             Spacer(Modifier.width(6.dp))
             IconButton(onClick = { refresh() }) {
                 Icon(Icons.Filled.Refresh, contentDescription = "刷新", tint = MaterialTheme.colorScheme.primary)
             }
         }
+
         Spacer(Modifier.height(10.dp))
+
+        // 分类筛选 + 搜索栏
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                val chips = listOf(
+                    null to (if (isEn) "All (${packs.size})" else "全部 (${packs.size})"),
+                    BedrockPackKind.Resource to (if (isEn) "Resource (${packs.count { it.kind == BedrockPackKind.Resource }})" else "资源包 (${packs.count { it.kind == BedrockPackKind.Resource }})"),
+                    BedrockPackKind.Behavior to (if (isEn) "Behavior (${packs.count { it.kind == BedrockPackKind.Behavior }})" else "行为包 (${packs.count { it.kind == BedrockPackKind.Behavior }})"),
+                    BedrockPackKind.Skin to (if (isEn) "Skins (${packs.count { it.kind == BedrockPackKind.Skin }})" else "皮肤 (${packs.count { it.kind == BedrockPackKind.Skin }})"),
+                    BedrockPackKind.WorldTemplate to (if (isEn) "Templates (${packs.count { it.kind == BedrockPackKind.WorldTemplate }})" else "模板 (${packs.count { it.kind == BedrockPackKind.WorldTemplate }})"),
+                )
+                items(chips) { (kind, label) ->
+                    FilterChip(
+                        selected = activeFilter == kind,
+                        onClick = { activeFilter = kind },
+                        label = { Text(label, style = MaterialTheme.typography.labelMedium) },
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text(if (isEn) "Search name / UUID..." else "搜索名称 / UUID...", style = MaterialTheme.typography.bodySmall) },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.width(230.dp),
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
 
         if (statusMessage.isNotBlank()) {
             Surface(
                 shape = RoundedCornerShape(8.dp),
-                color = if ("成功" in statusMessage) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                color = if (!statusIsError) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
                 else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f),
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -145,7 +232,7 @@ fun BedrockPackManagerScreen(versionId: String, versionDir: String, packType: St
                     statusMessage,
                     modifier = Modifier.padding(10.dp),
                     style = MaterialTheme.typography.bodySmall,
-                    color = if ("成功" in statusMessage) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                    color = if (!statusIsError) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                 )
             }
             Spacer(Modifier.height(8.dp))
@@ -155,28 +242,25 @@ fun BedrockPackManagerScreen(versionId: String, versionDir: String, packType: St
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
-        } else if (packs.isEmpty()) {
+        } else if (displayedPacks.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Filled.Inbox, contentDescription = null, modifier = Modifier.size(56.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f))
                     Spacer(Modifier.height(8.dp))
-                    Text(if (isEn) "No ${packLabel}s installed" else "暂无已安装的$packLabel", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        if (packs.isEmpty()) (if (isEn) "No packs installed" else "当前版本暂无资源/行为/皮肤包")
+                        else (if (isEn) "No matching packs" else "没有匹配的包"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Spacer(Modifier.height(8.dp))
                     FilledTonalButton(
-                        onClick = {
-                            scope.launch(Dispatchers.IO) {
-                                val result = doImportPack(versionDir, versionId, packType, packLabel)
-                                withContext(Dispatchers.Main) {
-                                    statusMessage = result
-                                    if ("成功" in result) refresh()
-                                }
-                            }
-                        },
+                        onClick = { triggerImport() },
                         shape = RoundedCornerShape(10.dp),
                     ) {
                         Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(if (isEn) "Import $packLabel" else "导入$packLabel")
+                        Text(if (isEn) "Import (.mcpack / .mcaddon / .zip)" else "导入 (.mcpack / .mcaddon / .zip)")
                     }
                 }
             }
@@ -188,7 +272,7 @@ fun BedrockPackManagerScreen(versionId: String, versionDir: String, packType: St
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxSize().padding(end = 8.dp),
                 ) {
-                    items(packs, key = { "${it.sourceFolder}/${it.name}" }) { pack ->
+                    items(displayedPacks, key = { "${it.kind.folderName}/${it.folderName}" }) { pack ->
                         ElevatedCard(
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
@@ -198,23 +282,37 @@ fun BedrockPackManagerScreen(versionId: String, versionDir: String, packType: St
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                val isBehavior = pack.sourceFolder == "behavior_packs" || packType == "behavior_packs"
-                                val packIconBitmap: ImageBitmap? = remember(pack.dir.absolutePath) {
-                                    val iconFile = if (pack.dir.isDirectory)
-                                        pack.dir.resolve("pack_icon.png")
-                                    else null
-                                    if (iconFile != null && iconFile.exists()) {
+                                val packIconBitmap: ImageBitmap? = remember(pack.iconFile?.absolutePath) {
+                                    pack.iconFile?.let { f ->
                                         runCatching {
-                                            org.jetbrains.skia.Image.makeFromEncoded(iconFile.readBytes()).toComposeImageBitmap()
+                                            org.jetbrains.skia.Image.makeFromEncoded(f.readBytes()).toComposeImageBitmap()
                                         }.getOrNull()
-                                    } else null
+                                    }
+                                }
+                                val (containerColor, contentColor, fallbackIcon) = when (pack.kind) {
+                                    BedrockPackKind.Behavior -> Triple(
+                                        MaterialTheme.colorScheme.primaryContainer,
+                                        MaterialTheme.colorScheme.onPrimaryContainer,
+                                        Icons.Filled.Code,
+                                    )
+                                    BedrockPackKind.Skin -> Triple(
+                                        MaterialTheme.colorScheme.secondaryContainer,
+                                        MaterialTheme.colorScheme.onSecondaryContainer,
+                                        Icons.Filled.Face,
+                                    )
+                                    BedrockPackKind.WorldTemplate -> Triple(
+                                        MaterialTheme.colorScheme.surfaceVariant,
+                                        MaterialTheme.colorScheme.onSurfaceVariant,
+                                        Icons.Filled.Map,
+                                    )
+                                    else -> Triple(
+                                        MaterialTheme.colorScheme.tertiaryContainer,
+                                        MaterialTheme.colorScheme.onTertiaryContainer,
+                                        Icons.Filled.Image,
+                                    )
                                 }
                                 Box(
-                                    modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp))
-                                        .background(
-                                            if (isBehavior) MaterialTheme.colorScheme.primaryContainer
-                                            else MaterialTheme.colorScheme.tertiaryContainer
-                                        ),
+                                    modifier = Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).background(containerColor),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     if (packIconBitmap != null) {
@@ -225,35 +323,87 @@ fun BedrockPackManagerScreen(versionId: String, versionDir: String, packType: St
                                             contentScale = ContentScale.Crop,
                                         )
                                     } else {
-                                        Icon(
-                                            if (isBehavior) Icons.Filled.Code else Icons.Filled.Image,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(22.dp),
-                                            tint = if (isBehavior) MaterialTheme.colorScheme.onPrimaryContainer
-                                            else MaterialTheme.colorScheme.onTertiaryContainer,
-                                        )
+                                        Icon(fallbackIcon, contentDescription = null, modifier = Modifier.size(22.dp), tint = contentColor)
                                     }
                                 }
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        pack.displayName,
-                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    val typeLabel = if (isEn) when (pack.sourceFolder) { "behavior_packs" -> "BP"; "resource_packs" -> "RP"; else -> "" } else when (pack.sourceFolder) { "behavior_packs" -> "行为包"; "resource_packs" -> "资源包"; else -> "" }
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            pack.displayName,
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = containerColor.copy(alpha = 0.7f),
+                                        ) {
+                                            Text(
+                                                if (isEn) pack.kind.name else pack.kind.label,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = contentColor,
+                                            )
+                                        }
+                                        if (pack.version.isNotBlank()) {
+                                            Text(
+                                                "v${pack.version}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                            )
+                                        }
+                                    }
+                                    if (pack.description.isNotBlank()) {
+                                        Text(
+                                            pack.description,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                     Text(
                                         buildString {
-                                            if (typeLabel.isNotBlank()) append("[$typeLabel] ")
                                             append(formatSize(pack.sizeBytes))
-                                            append("  ·  ${pack.name}")
+                                            append("  ·  ${pack.folderName}")
+                                            if (pack.uuid.isNotBlank()) append("  ·  ${pack.uuid.take(8)}")
                                         },
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                }
+
+                                val isExporting = exportingPackPath == pack.dir.absolutePath
+                                IconButton(
+                                    onClick = {
+                                        if (!isExporting) {
+                                            exportingPackPath = pack.dir.absolutePath
+                                            scope.launch(Dispatchers.IO) {
+                                                val (msg, isErr) = doExportPack(pack, isEn)
+                                                withContext(Dispatchers.Main) {
+                                                    exportingPackPath = null
+                                                    statusMessage = msg
+                                                    statusIsError = isErr
+                                                }
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    if (isExporting) {
+                                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(
+                                            Icons.Filled.FileUpload,
+                                            contentDescription = if (isEn) "Export .mcpack" else "导出为 .mcpack",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = { confirmDeleteTarget = pack },
@@ -278,8 +428,8 @@ fun BedrockPackManagerScreen(versionId: String, versionDir: String, packType: St
     if (target != null) {
         AlertDialog(
             onDismissRequest = { confirmDeleteTarget = null },
-            title = { Text(if (isEn) "Delete ${target.name}?" else "删除 ${target.name}？") },
-            text = { Text(if (isEn) "This action is irreversible and will remove the $packLabel from the version profile." else "此操作不可恢复，将从版本存档目录中删除该${packLabel}。") },
+            title = { Text(if (isEn) "Delete ${target.displayName}?" else "删除「${target.displayName}」？") },
+            text = { Text(if (isEn) "This action is irreversible and will remove the pack from ${target.kind.folderName}." else "此操作不可恢复，将从 ${target.kind.folderName} 目录中永久删除该包。") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -287,7 +437,9 @@ fun BedrockPackManagerScreen(versionId: String, versionDir: String, packType: St
                         scope.launch(Dispatchers.IO) {
                             val deleted = if (target.dir.isDirectory) target.dir.deleteRecursively() else target.dir.delete()
                             withContext(Dispatchers.Main) {
-                                statusMessage = if (deleted) (if (isEn) "Deleted: ${target.name}" else "已删除: ${target.name}") else (if (isEn) "Delete failed" else "删除失败")
+                                statusIsError = !deleted
+                                statusMessage = if (deleted) (if (isEn) "Deleted: ${target.displayName}" else "已删除: ${target.displayName}")
+                                else (if (isEn) "Delete failed" else "删除失败")
                                 refresh()
                             }
                         }
@@ -302,44 +454,100 @@ fun BedrockPackManagerScreen(versionId: String, versionDir: String, packType: St
     }
 }
 
-private fun doImportPack(versionDir: String, versionId: String, packType: String, packLabel: String): String {
+private fun doSmartImportPacks(
+    versionDir: File,
+    versionId: String,
+    minecraftDir: String,
+    comMojang: File,
+    kindHint: BedrockPackKind?,
+    isEn: Boolean,
+): Triple<String, Boolean, Int> {
     return try {
         val chooser = javax.swing.JFileChooser()
-        chooser.dialogTitle = "选择${packLabel}文件 (.mcpack/.mcaddon)"
+        chooser.dialogTitle = if (isEn) "Select Bedrock Packages" else "选择基岩版资源/行为包 (.mcpack / .mcaddon / .zip / .mcworld)"
         chooser.isMultiSelectionEnabled = true
         chooser.fileFilter = javax.swing.filechooser.FileNameExtensionFilter(
-            "${packLabel}文件", "mcpack", "mcaddon", "zip"
+            "Bedrock Packages (.mcpack, .mcaddon, .mcworld, .mctemplate, .zip)",
+            "mcpack", "mcaddon", "mcworld", "mctemplate", "zip",
         )
-        if (chooser.showOpenDialog(null) != javax.swing.JFileChooser.APPROVE_OPTION) return "已取消"
-        val files = chooser.selectedFiles ?: return "未选择文件"
-        val minecraftDir = File(versionDir).parentFile?.parentFile?.absolutePath
-            ?: return "无法解析 Minecraft 根目录"
-        val engine = BedrockLaunchEngine()
-        val profileDir = engine.resolveBedrockVersionComMojang(minecraftDir, versionId)
-        var success = 0
+        if (chooser.showOpenDialog(null) != javax.swing.JFileChooser.APPROVE_OPTION) {
+            return Triple(if (isEn) "Cancelled" else "已取消", false, 0)
+        }
+        val files = chooser.selectedFiles ?: return Triple(if (isEn) "No file selected" else "未选择文件", false, 0)
+        val hint = when (kindHint) {
+            BedrockPackKind.Resource -> "texture_pack"
+            BedrockPackKind.Behavior -> "addon"
+            BedrockPackKind.Skin -> "skin"
+            BedrockPackKind.WorldTemplate -> "map"
+            else -> ""
+        }
+        val importedItems = mutableListOf<String>()
         val failed = mutableListOf<String>()
         for (f in files) {
-            runCatching { engine.injectAddon(f.absolutePath, profileDir) }
-                .onSuccess { success++ }.onFailure { failed.add(f.name) }
+            runCatching {
+                val res = BedrockPackAndWorldManager.analyzeAndImportArchive(
+                    archiveFile = f,
+                    versionId = versionId,
+                    versionDir = versionDir,
+                    minecraftDir = minecraftDir,
+                    contentTypeHint = hint,
+                )
+                res.items.forEach { importedItems += "${it.name}(${it.kind.label})" }
+            }.onFailure {
+                failed += "${f.name}: ${it.message}"
+            }
         }
-        if (failed.isEmpty()) "成功导入 $success 个${packLabel}"
-        else "部分成功：$success 个成功，${failed.size} 个失败"
-    } catch (e: Exception) { "导入失败: ${e.message}" }
+        if (importedItems.isNotEmpty()) {
+            BedrockLaunchEngine().syncComMojangJunctionsForImport(comMojang, versionId)
+        }
+        when {
+            failed.isEmpty() -> Triple(
+                if (isEn) "✓ Imported ${importedItems.size} item(s): ${importedItems.joinToString(", ")}"
+                else "✓ 成功自动识别并导入 ${importedItems.size} 项: ${importedItems.joinToString("、")}",
+                false,
+                importedItems.size,
+            )
+            importedItems.isEmpty() -> Triple(
+                if (isEn) "Import failed: ${failed.joinToString()}" else "导入失败: ${failed.joinToString()}",
+                true,
+                0,
+            )
+            else -> Triple(
+                if (isEn) "Partial import (${importedItems.size} succeeded, ${failed.size} failed): ${failed.joinToString()}"
+                else "部分成功 (${importedItems.size} 项成功，${failed.size} 个失败): ${failed.joinToString()}",
+                true,
+                importedItems.size,
+            )
+        }
+    } catch (e: Exception) {
+        Triple(if (isEn) "Import error: ${e.message}" else "导入异常: ${e.message}", true, 0)
+    }
 }
 
-// 从包目录的 manifest.json 读取包的显示名称 
-private fun readPackDisplayName(packFile: File): String? = runCatching {
-    val manifest = if (packFile.isDirectory) File(packFile, "manifest.json")
-    else return@runCatching null
-    if (!manifest.exists()) return@runCatching null
-    val json = Json { ignoreUnknownKeys = true }
-    val root = json.parseToJsonElement(manifest.readText()).jsonObject
-    root["header"]?.jsonObject?.get("name")?.jsonPrimitive?.content
-        ?.takeIf { it.isNotBlank() }
-}.getOrNull()
+private fun doExportPack(pack: ScannedPackInfo, isEn: Boolean): Pair<String, Boolean> {
+    return try {
+        val ext = if (pack.kind == BedrockPackKind.WorldTemplate) "mctemplate" else "mcpack"
+        val safeName = pack.displayName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { pack.folderName }
+        val chooser = javax.swing.JFileChooser()
+        chooser.dialogTitle = if (isEn) "Export as .$ext" else "导出为 .$ext"
+        chooser.selectedFile = File("$safeName.$ext")
+        chooser.fileFilter = javax.swing.filechooser.FileNameExtensionFilter("Bedrock Pack (.$ext)", ext)
+        if (chooser.showSaveDialog(null) != javax.swing.JFileChooser.APPROVE_OPTION) {
+            return (if (isEn) "Cancelled" else "已取消") to false
+        }
+        var dest = chooser.selectedFile ?: return (if (isEn) "No destination selected" else "未选择保存路径") to true
+        if (!dest.name.endsWith(".$ext", ignoreCase = true)) {
+            dest = File(dest.parent, "${dest.name}.$ext")
+        }
+        BedrockPackAndWorldManager.exportDirectoryAsZip(pack.dir, dest)
+        (if (isEn) "✓ Exported to ${dest.absolutePath}" else "✓ 已导出到 ${dest.absolutePath}") to false
+    } catch (e: Exception) {
+        (if (isEn) "Export failed: ${e.message}" else "导出失败: ${e.message}") to true
+    }
+}
 
 private fun formatSize(bytes: Long): String = when {
     bytes >= 1_048_576 -> "${"%.1f".format(bytes / 1_048_576.0)} MB"
     bytes >= 1_024 -> "${"%.0f".format(bytes / 1_024.0)} KB"
-    else -> "${bytes} B"
+    else -> "$bytes B"
 }

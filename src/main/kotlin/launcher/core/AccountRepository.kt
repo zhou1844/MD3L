@@ -38,8 +38,66 @@ object AccountRepository {
     }
 
     private val client = HttpClient(CIO) {
-        engine { requestTimeout = 30_000 }
+        engine {
+            requestTimeout = 30_000
+            proxy = detectSystemProxy()
+        }
     }
+
+    private fun detectSystemProxy(): java.net.Proxy? = runCatching {
+        val env = System.getenv("HTTPS_PROXY") ?: System.getenv("https_proxy")
+            ?: System.getenv("HTTP_PROXY") ?: System.getenv("http_proxy")
+        if (!env.isNullOrBlank()) {
+            val uri = java.net.URI(if ("://" in env) env else "http://$env")
+            val host = uri.host
+            val port = if (uri.port > 0) uri.port else 7890
+            if (!host.isNullOrBlank()) return@runCatching java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress(host, port))
+        }
+        val os = System.getProperty("os.name", "").lowercase()
+        if ("win" in os) {
+            val proc = ProcessBuilder(
+                "reg", "query",
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                "/v", "ProxyEnable",
+            ).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText()
+            proc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+            if (out.contains("0x1")) {
+                val p2 = ProcessBuilder(
+                    "reg", "query",
+                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                    "/v", "ProxyServer",
+                ).redirectErrorStream(true).start()
+                val out2 = p2.inputStream.bufferedReader().readText()
+                p2.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+                val server = Regex("""ProxyServer\s+REG_SZ\s+(\S+)""").find(out2)?.groupValues?.get(1)
+                if (!server.isNullOrBlank()) {
+                    val raw = if ("=" in server) {
+                        server.split(";").firstOrNull { it.startsWith("https=", true) }?.substringAfter("=")
+                            ?: server.split(";").firstOrNull()?.substringAfter("=")
+                    } else server
+                    val uri = java.net.URI("http://${raw?.trim()}")
+                    val host = uri.host
+                    val port = if (uri.port > 0) uri.port else 7890
+                    if (!host.isNullOrBlank()) return@runCatching java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress(host, port))
+                }
+            }
+        }
+        null
+    }.getOrNull()
+
+    private fun curlPostForm(url: String, formData: Map<String, String>): String? = runCatching {
+        val cmd = mutableListOf("curl.exe", "-sL", "--connect-timeout", "15", "--max-time", "30")
+        formData.forEach { (k, v) ->
+            cmd.add("--data-urlencode")
+            cmd.add("$k=$v")
+        }
+        cmd.add(url)
+        val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+        val text = proc.inputStream.bufferedReader().readText()
+        val ok = proc.waitFor(35, java.util.concurrent.TimeUnit.SECONDS)
+        if (ok && proc.exitValue() == 0 && text.isNotBlank()) text.trim() else null
+    }.getOrNull()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -139,6 +197,7 @@ object AccountRepository {
         }
         _accounts.value = list
         _activeAccount.value = session
+        _refreshState.value = RefreshState.Idle
         persistToDisk()
         session
     }
@@ -161,6 +220,7 @@ object AccountRepository {
         }
         _accounts.value = list
         _activeAccount.value = session
+        _refreshState.value = RefreshState.Idle
         persistToDisk()
         session
     }
@@ -288,6 +348,7 @@ object AccountRepository {
         }
         _accounts.value = list
         _activeAccount.value = session
+        _refreshState.value = RefreshState.Idle
         persistToDisk()
         session
     }
@@ -312,28 +373,102 @@ object AccountRepository {
         }
     }
 
-    private suspend fun silentRefresh(session: AccountSession) {
-        _refreshState.value = RefreshState.Refreshing(session.username)
-        try {
-            val resp = client.submitForm(
-                url = TOKEN_URL,
+    private data class TokenRefreshAttempt(
+        val body: JsonObject?,
+        val error: String?,
+        val errorDescription: String?,
+    )
+
+    private suspend fun requestTokenRefresh(
+        endpoint: String,
+        refreshToken: String,
+        includeScope: Boolean,
+    ): TokenRefreshAttempt {
+        val formMap = buildMap {
+            put("grant_type", "refresh_token")
+            put("client_id", CLIENT_ID)
+            put("refresh_token", refreshToken)
+            if (includeScope) {
+                put("scope", "XboxLive.signin XboxLive.offline_access")
+            }
+        }
+        val text = try {
+            client.submitForm(
+                url = endpoint,
                 formParameters = parameters {
-                    append("grant_type", "refresh_token")
-                    append("client_id", CLIENT_ID)
-                    append("refresh_token", session.refreshToken)
-                    append("scope", "XboxLive.signin XboxLive.offline_access")
+                    formMap.forEach { (k, v) -> append(k, v) }
                 },
+            ).bodyAsText()
+        } catch (e: Exception) {
+            curlPostForm(endpoint, formMap) ?: throw e
+        }
+        val obj = json.parseToJsonElement(text).jsonObject
+        val err = obj["error"]?.jsonPrimitive?.contentOrNull
+        val desc = obj["error_description"]?.jsonPrimitive?.contentOrNull
+        return TokenRefreshAttempt(
+            body = if (err.isNullOrBlank()) obj else null,
+            error = err,
+            errorDescription = desc,
+        )
+    }
+
+    private suspend fun silentRefresh(session: AccountSession): AccountSession? {
+        _refreshState.value = RefreshState.Refreshing(session.username)
+        if (session.refreshToken.isBlank()) {
+            _refreshState.value = RefreshState.Failed(
+                message = "微软登录凭证缺失，请点击「重新验证」重新登录",
+                needsReauth = true,
+                accountUuid = session.uuid,
             )
-            val body = json.parseToJsonElement(resp.bodyAsText()).jsonObject
-            val error = body["error"]?.jsonPrimitive?.contentOrNull
-            if (!error.isNullOrBlank()) {
-                _refreshState.value = RefreshState.Failed("Refresh token 已失效: $error")
-                return
+            return null
+        }
+        try {
+            // 依次尝试 Live 无 scope、Live 带 scope 与 Consumers v2 端点，兼容不同阶段颁发的 refresh_token
+            val attempts = listOf(
+                Triple(TOKEN_URL, false, "Live"),
+                Triple(TOKEN_URL, true, "Live+Scope"),
+                Triple("https://login.microsoftonline.com/consumers/oauth2/v2.0/token", true, "MSA-v2"),
+            )
+            var tokenBody: JsonObject? = null
+            var lastError = ""
+            for ((endpoint, withScope, label) in attempts) {
+                val res = runCatching { requestTokenRefresh(endpoint, session.refreshToken, withScope) }
+                    .onFailure { println("[Auth] Refresh 通道 $label 网络异常: ${it.message}") }
+                    .getOrNull() ?: continue
+                if (res.body != null && res.body["access_token"] != null) {
+                    tokenBody = res.body
+                    break
+                }
+                if (!res.error.isNullOrBlank()) {
+                    lastError = res.error
+                    println("[Auth] Refresh 通道 $label 返回 ${res.error}: ${res.errorDescription.orEmpty()}")
+                }
             }
 
-            val newAccessToken = body["access_token"]!!.jsonPrimitive.content
-            val newRefreshToken = body["refresh_token"]?.jsonPrimitive?.contentOrNull ?: session.refreshToken
-            val expiresIn = body["expires_in"]?.jsonPrimitive?.longOrNull ?: 3600
+            if (tokenBody == null) {
+                val isGrantInvalid = lastError.equals("invalid_grant", ignoreCase = true) ||
+                    lastError.equals("expired_token", ignoreCase = true) ||
+                    lastError.equals("interaction_required", ignoreCase = true)
+                _refreshState.value = if (isGrantInvalid) {
+                    RefreshState.Failed(
+                        message = "微软登录授权已过期或被撤销 ($lastError)，请重新验证",
+                        needsReauth = true,
+                        accountUuid = session.uuid,
+                    )
+                } else {
+                    RefreshState.Failed(
+                        message = if (lastError.isNotBlank()) "Token 刷新失败: $lastError" else "Token 刷新失败：请检查网络连接",
+                        needsReauth = false,
+                        accountUuid = session.uuid,
+                    )
+                }
+                return null
+            }
+
+            val newAccessToken = tokenBody["access_token"]!!.jsonPrimitive.content
+            val newRefreshToken = tokenBody["refresh_token"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: session.refreshToken
+            val expiresIn = tokenBody["expires_in"]?.jsonPrimitive?.longOrNull ?: 3600
 
             val (xblToken, uhs) = authenticateXboxLive(newAccessToken)
             val xstsToken = authenticateXSTS(xblToken)
@@ -362,11 +497,34 @@ object AccountRepository {
             val idx = list.indexOfFirst { it.uuid == refreshed.uuid }
             if (idx >= 0) list[idx] = refreshed
             _accounts.value = list
-            _activeAccount.value = refreshed
+            if (_activeAccount.value?.uuid == refreshed.uuid || _activeAccount.value == null) {
+                _activeAccount.value = refreshed
+            }
             persistToDisk()
             _refreshState.value = RefreshState.Success(refreshed.username)
+            return refreshed
         } catch (e: Exception) {
-            _refreshState.value = RefreshState.Failed("静默刷新失败: ${e.message}")
+            _refreshState.value = RefreshState.Failed(
+                message = "静默刷新失败: ${e.message}",
+                needsReauth = false,
+                accountUuid = session.uuid,
+            )
+            return null
+        }
+    }
+
+    suspend fun refreshAccount(uuid: String): AccountSession? = withContext(Dispatchers.IO) {
+        val account = _accounts.value.find { it.uuid == uuid } ?: return@withContext null
+        when (account.type) {
+            AccountType.MSA -> silentRefresh(account) ?: refreshSkin(uuid)
+            AccountType.ThirdParty -> {
+                _refreshState.value = RefreshState.Refreshing(account.username)
+                val updated = refreshSkin(uuid)
+                _refreshState.value = if (updated != null) RefreshState.Success(updated.username)
+                else RefreshState.Failed("第三方账号皮肤刷新失败", needsReauth = false, accountUuid = uuid)
+                updated
+            }
+            else -> null
         }
     }
 
@@ -427,9 +585,10 @@ object AccountRepository {
             AccountType.MSA -> {
                 try {
                     val profile = fetchMinecraftProfile(account.minecraftAccessToken)
+                    if (profile.name.isBlank()) throw IllegalStateException("Profile empty or token expired")
                     account.copy(skinUri = profile.skinUrl, skinModel = profile.skinModel)
                 } catch (e: Exception) {
-                    println("[SkinRefresh] MSA 刷新皮肤失败: ${e.message}")
+                    println("[SkinRefresh] MSA 刷新皮肤失败，尝试静默刷新 Token: ${e.message}")
                     null
                 }
             }
@@ -639,5 +798,9 @@ sealed class RefreshState {
     data object Idle : RefreshState()
     data class Refreshing(val username: String) : RefreshState()
     data class Success(val username: String) : RefreshState()
-    data class Failed(val message: String) : RefreshState()
+    data class Failed(
+        val message: String,
+        val needsReauth: Boolean = false,
+        val accountUuid: String = "",
+    ) : RefreshState()
 }

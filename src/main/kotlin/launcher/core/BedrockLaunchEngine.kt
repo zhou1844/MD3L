@@ -57,7 +57,12 @@ class BedrockLaunchEngine : ILaunchEngine {
                     ?: versionDir.parentFile?.parentFile?.absolutePath ?: ""
                 runCatching {
                     val targetProfile = engine.resolveBedrockVersionComMojang(resolvedDir, versionId)
-                    engine.switchProfileJunction(targetProfile)
+                    if (engine.isGdkVersion(versionId)) {
+                        engine.switchProfileJunction(targetProfile)
+                        engine.switchGdkProfileJunction(targetProfile, versionId)
+                    } else {
+                        engine.switchProfileJunction(targetProfile)
+                    }
                     println("[Bedrock] 预热：存档 Junction 已提前切换至 ${targetProfile.absolutePath}")
                 }.onFailure { println("[Bedrock] 预热：Junction 切换失败（不影响启动）: ${it.message}") }
                 // 3. 若已有 .installed marker，验证注册状态并缓存结果
@@ -141,112 +146,97 @@ class BedrockLaunchEngine : ILaunchEngine {
     }
 
     /**
-     * 解析 GDK 版 Minecraft 的 com.mojang 数据目录。
-     * 优先扫描 users/ 下已登录的 Xbox 用户（XUID 目录），
-     * 回退到 users/shared。
+     * 解析 GDK 版 Minecraft 的全部可能 com.mojang 数据目录。
+     * 包含 users/ 下所有已登录的 Xbox 用户（XUID 目录）以及 users/shared。
+     * 游戏进程可能写入其中任意一个，因此必须全部纳入 junction 隔离。
      */
-    private fun resolveGdkComMojang(versionId: String): File {
+    private fun resolveGdkFixedComMojangCandidates(versionId: String): List<File> {
         val appData = System.getenv("APPDATA") ?: System.getProperty("user.home")
         val folderName = if (versionId.contains("preview", ignoreCase = true) ||
             versionId.contains("beta", ignoreCase = true)
         ) "Minecraft Bedrock Preview" else "Minecraft Bedrock"
         val baseDir = File(appData, folderName)
         val usersDir = File(baseDir, "users")
-        // 动态扫描已登录的 Xbox 用户目录（XUID 是唯一的数字 ID）
+        val candidates = mutableListOf<File>()
         if (usersDir.isDirectory) {
-            val activeXuid = usersDir.listFiles()?.firstOrNull { dir ->
-                dir.isDirectory && File(dir, "games/com.mojang").exists()
-            }
-            if (activeXuid != null) {
-                println("[MD3L] 发现 GDK Xbox 用户目录: ${activeXuid.name}")
-                return File(activeXuid, "games/com.mojang")
+            usersDir.listFiles()?.filter { dir ->
+                dir.isDirectory && !dir.name.equals("shared", ignoreCase = true)
+            }?.sortedBy { it.name }?.forEach { xuidDir ->
+                println("[MD3L] 发现 GDK Xbox 用户目录: ${xuidDir.name}")
+                candidates.add(File(xuidDir, "games/com.mojang"))
             }
         }
-        // 回退到 users/shared
-        return File(usersDir, "shared/games/com.mojang").apply { mkdirs() }
+        candidates.add(File(usersDir, "shared/games/com.mojang"))
+        return candidates.distinct()
     }
 
     fun resolveVersionProfilePublic(minecraftDir: String, versionId: String): File =
         resolveVersionProfile(minecraftDir, versionId)
 
-    /**
-     * 返回版本的 com.mojang 目录，统一使用 bedrock_profiles/<versionId>/com.mojang。
-     * Pack/World 管理、导出/导入、启动 junction 均走此路径。
-     */
     fun resolveBedrockVersionComMojang(minecraftDir: String, versionId: String): File {
-        // GDK versions write to a fixed APPDATA path (not UWP junction-controlled).
-        // World manager, pack manager, and launch must all use this real path.
-        if (isGdkVersion(versionId.removePrefix("Bedrock ").trim())) {
-            return resolveGdkComMojang(versionId)
-        }
-        val profile = resolveVersionProfile(minecraftDir, versionId)
-        // 如果隔离目录为空（版本号低于 GDK 阈值但实际是 GDK 安装），
-        // 尝试 GDK 路径作为后备
-        if (!profile.isDirectory || profile.listFiles().isNullOrEmpty()) {
-            val gdkPath = resolveGdkComMojang(versionId)
-            if (gdkPath.isDirectory && gdkPath.listFiles()?.isNotEmpty() == true) {
-                println("[MD3L] 非 GDK 版本 ${versionId} 使用 GDK 数据路径后备: ${gdkPath.absolutePath}")
-                return gdkPath
-            }
-        }
-        return profile
+        return resolveVersionProfile(minecraftDir, versionId)
     }
 
-    /**
-     * 返回当前活跃的 com.mojang 目录（Mod 下载安装用），统一走 bedrock_profiles。
-     */
     fun resolveActiveComMojangPublic(minecraftDir: String, versionId: String): File {
-        if (isGdkVersion(versionId.removePrefix("Bedrock ").trim())) {
-            return resolveGdkComMojang(versionId)
-        }
-        val profile = resolveVersionProfile(minecraftDir, versionId)
-        // 相同后备逻辑（Mod 下载安装等场景）
-        if (!profile.isDirectory || profile.listFiles().isNullOrEmpty()) {
-            val gdkPath = resolveGdkComMojang(versionId)
-            if (gdkPath.isDirectory && gdkPath.listFiles()?.isNotEmpty() == true) {
-                return gdkPath
-            }
-        }
-        return profile
+        return resolveVersionProfile(minecraftDir, versionId)
     }
 
     private fun resolveVersionProfile(minecraftDir: String, versionId: String): File {
-        if (isGdkVersion(versionId.removePrefix("Bedrock ").trim())) {
-            return resolveGdkComMojang(versionId)
+        val cleanId = BedrockPackAndWorldManager.normalizeVersionId(versionId)
+        val mcRoot = minecraftDir.takeIf { it.isNotBlank() } ?: File("mc").absolutePath
+        val versionDir = File(mcRoot, "bedrock_versions/$cleanId").takeIf { it.isDirectory }
+        return BedrockPackAndWorldManager.resolveComMojangDir(mcRoot, versionId, versionDir)
+    }
+
+    /**
+     * 导入资源/地图后若游戏未运行，主动刷新 GDK/UWP Junction 指向当前版本存档，确保开游即可看到导入内容。
+     */
+    fun syncComMojangJunctionsForImport(targetProfile: File, versionId: String) {
+        val isRunning = ProcessHandle.allProcesses().anyMatch {
+            it.info().command().orElse("").endsWith("Minecraft.Windows.exe", ignoreCase = true)
         }
-        // 优先使用用户自定义存档根目录（可避免跨盘符拷贝）
-        val customProfilesDir = runCatching { runBlocking { AppSettings.load() }.bedrockProfilesDir }.getOrNull()
-        val base = if (!customProfilesDir.isNullOrBlank()) {
-            File(customProfilesDir, "md3l_profiles")
-        } else {
-            val uwpRoot = findUwpPackageRoots().firstOrNull()
-            if (uwpRoot != null) {
-                File(uwpRoot, "LocalState/md3l_profiles")
-            } else {
-                File(minecraftDir.takeIf { it.isNotBlank() } ?: File("mc").absolutePath, "bedrock_profiles")
-            }
+        if (isRunning) return
+        if (isGdkVersion(versionId)) {
+            runCatching { switchGdkProfileJunction(targetProfile, versionId) }
         }
-        return File(base, "$versionId/com.mojang").apply { mkdirs() }
+        runCatching { switchProfileJunction(targetProfile) }
     }
 
     private fun readJunctionTarget(dir: File): File? {
         if (!dir.exists()) return null
         return try {
-            val proc = ProcessBuilder("fsutil", "reparsepoint", "query", dir.absolutePath)
+            val escaped = dir.absolutePath.replace("'", "''")
+            val script = "\$i = Get-Item -LiteralPath '$escaped' -Force -ErrorAction SilentlyContinue; " +
+                "if (\$i -and \$i.LinkType -eq 'Junction') { Write-Output \$i.Target }"
+            val proc = ProcessBuilder("powershell", "-NoProfile", "-Command", script)
                 .redirectErrorStream(true).start()
-            val text = proc.inputStream.bufferedReader().readText()
+            val out = proc.inputStream.bufferedReader().readText().trim().lines()
+                .firstOrNull { it.isNotBlank() }
             proc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
-            if (proc.exitValue() != 0) return null
-            val target = text.lineSequence()
-                .firstOrNull { it.trimStart().startsWith("Print Name:", ignoreCase = true) }
-                ?.substringAfter(":")?.trim()
-                ?: text.lineSequence()
-                    .firstOrNull { it.trimStart().startsWith("Substitute Name:", ignoreCase = true) }
-                    ?.substringAfter(":")?.trim()
-                    ?.removePrefix("\\??\\")
-            target?.let { File(it).canonicalFile }
+            if (out != null && File(out).exists()) File(out).canonicalFile else null
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun isReparsePoint(dir: File): Boolean {
+        if (!dir.exists()) return false
+        return try {
+            val escaped = dir.absolutePath.replace("'", "''")
+            val script = "\$i = Get-Item -LiteralPath '$escaped' -Force -ErrorAction SilentlyContinue; " +
+                "if (\$i -and \$i.LinkType -eq 'Junction') { Write-Output 'JUNCTION' } else { Write-Output 'NO' }"
+            val proc = ProcessBuilder("powershell", "-NoProfile", "-Command", script)
+                .redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            proc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+            if (out.isBlank()) {
+                // 无法确定时保守视为 junction，绝不触发数据搬移
+                return true
+            }
+            out.contains("JUNCTION", ignoreCase = true)
+        } catch (_: Exception) {
+            // 读取失败时保守视为 junction，保护存档不被搬移
+            true
         }
     }
 
@@ -271,7 +261,7 @@ class BedrockLaunchEngine : ILaunchEngine {
                 return@forEach
             }
 
-            if (comMojang.exists() && currentTarget == null) {
+            if (!isReparsePoint(comMojang) && comMojang.exists() && currentTarget == null) {
                 println("[Bedrock] 首次迁移：/MOVE 方式将数据移动到版本 profile（无文件复制，速度极快）")
                 val moved = tryRobocopyMove(comMojang, targetProfile)
                 if (moved) {
@@ -332,6 +322,87 @@ class BedrockLaunchEngine : ILaunchEngine {
         return allOk
     }
 
+    private fun switchGdkProfileJunction(targetProfile: File, versionId: String): Boolean {
+        val candidates = resolveGdkFixedComMojangCandidates(versionId)
+        targetProfile.mkdirs()
+        var allOk = true
+        candidates.forEach { fixedComMojang ->
+            val ok = switchSingleGdkJunction(fixedComMojang, targetProfile)
+            if (!ok) allOk = false
+        }
+        return allOk
+    }
+
+    private fun switchSingleGdkJunction(fixedComMojang: File, targetProfile: File): Boolean {
+        val parent = fixedComMojang.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        targetProfile.mkdirs()
+
+        val currentTarget = readJunctionTarget(fixedComMojang)
+        if (currentTarget != null && currentTarget == targetProfile.canonicalFile) {
+            println("[Bedrock] GDK Junction 已正确指向 ${targetProfile.canonicalFile}，零切换")
+            return true
+        }
+
+        if (!isReparsePoint(fixedComMojang) && fixedComMojang.exists() && currentTarget == null) {
+            println("[Bedrock] GDK 首次迁移：/MOVE 方式将数据移动到版本 profile")
+            val moved = tryRobocopyMove(fixedComMojang, targetProfile)
+            if (moved) {
+                println("[Bedrock] GDK 数据移动完成: ${targetProfile.absolutePath}")
+                fixedComMojang.deleteRecursively()
+            } else {
+                println("[Bedrock] GDK /MOVE 失败，回退增量复制")
+                val copied = tryRobocopyIncremental(fixedComMojang, targetProfile)
+                if (copied) {
+                    val profileHasData = targetProfile.exists() && (targetProfile.listFiles()?.isNotEmpty() == true)
+                    if (profileHasData) {
+                        fixedComMojang.deleteRecursively()
+                        println("[Bedrock] GDK 增量复制迁移完成: ${targetProfile.absolutePath}")
+                    } else {
+                        println("[Bedrock] GDK 警告：迁移后 profile 目录为空，保留源目录以保护数据")
+                        return false
+                    }
+                } else {
+                    println("[Bedrock] GDK 数据迁移失败，保留原始 com.mojang 目录以防止数据丢失")
+                    return false
+                }
+            }
+        }
+
+        if (fixedComMojang.exists() || currentTarget != null) {
+            val rm = ProcessBuilder("cmd", "/c", "rmdir", fixedComMojang.absolutePath)
+                .redirectErrorStream(true).start()
+            rm.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
+            if (fixedComMojang.exists() && fixedComMojang.isDirectory && fixedComMojang.listFiles()?.isEmpty() == true) {
+                fixedComMojang.delete()
+            }
+            if (fixedComMojang.exists()) {
+                throw RuntimeException(
+                    "无法移除旧的 GDK com.mojang 目录/junction: ${fixedComMojang.absolutePath}\n" +
+                    "请手动删除该目录后重试，或以管理员身份运行启动器。"
+                )
+            }
+        }
+
+        val mk = ProcessBuilder(
+            "cmd", "/c", "mklink", "/J",
+            fixedComMojang.absolutePath,
+            targetProfile.canonicalPath
+        ).redirectErrorStream(true).start()
+        val mkOut = mk.inputStream.bufferedReader().readText().trim()
+        mk.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
+        if (mk.exitValue() != 0 && !fixedComMojang.exists()) {
+            throw RuntimeException(
+                "GDK 版本存档 Junction 建立失败，请以管理员身份运行启动器。\n" +
+                "路径: ${fixedComMojang.absolutePath}\n错误: $mkOut"
+            )
+        }
+        println("[Bedrock] GDK Junction 建立成功: ${fixedComMojang.absolutePath} → ${targetProfile.canonicalPath}")
+        return true
+    }
+
     private fun tryRobocopyMove(sourceDir: File, targetDir: File): Boolean {
         return try {
             val proc = ProcessBuilder(
@@ -369,8 +440,125 @@ class BedrockLaunchEngine : ILaunchEngine {
     private fun backupBedrockDataFromInstalledPackages(backupDir: File) {}
     private fun restoreBedrockDataToInstalledPackages(backupDir: File) {}
 
-    fun checkRuntime() {
+    fun checkRuntime(versionDir: File? = null) {
         runtimeChecked = true
+        if (versionDir != null && isGdkDirectory(versionDir, versionDir.name)) {
+            ensureGdkRuntimeDependencies(versionDir)
+        } else if (versionDir != null && versionDir.isDirectory) {
+            ensureVCLibsInstalled()
+        }
+    }
+
+    private fun ensureGdkRuntimeDependencies(versionDir: File) {
+        // 1. Check Microsoft Gaming Services (required for Xbox Live / GDK package licensing)
+        val gamingServicesOk = runCatching {
+            val proc = ProcessBuilder(
+                "powershell", "-NoProfile", "-Command",
+                "if (Get-AppxPackage -Name 'Microsoft.GamingServices' -ErrorAction SilentlyContinue) { 'OK' }",
+            ).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            proc.waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
+            out.contains("OK")
+        }.getOrDefault(true)
+        if (!gamingServicesOk) {
+            throw RuntimeException(
+                "缺少 Microsoft Gaming Services（Xbox 游戏服务），GDK 基岩版无法激活启动。\n\n" +
+                    "请通过 Microsoft Store 安装「游戏服务 (Gaming Services)」：\n" +
+                    "ms-windows-store://pdp/?productid=9MWPM2CQNLHN\n" +
+                    "或打开 Xbox 应用自动修复服务后重新启动。",
+            )
+        }
+
+        // 2. Check VC++ x64 Desktop Runtime (vcruntime140.dll)
+        val vcDll = File(System.getenv("SystemRoot") ?: "C:\\Windows", "System32/vcruntime140.dll")
+        if (!vcDll.exists()) {
+            throw RuntimeException(
+                "缺少 Visual C++ 2015-2022 Redistributable (x64)。\n" +
+                    "请前往 https://aka.ms/vs/17/release/vc_redist.x64.exe 下载安装后重试。",
+            )
+        }
+
+        // 3. Install bundled GameInputRedist.msi if not yet recorded in MD3L status marker
+        val msiFile = File(versionDir, "Installers/GameInputRedist.msi")
+        val md3lConfigDir = File(versionDir, "config/md3l").also { it.mkdirs() }
+        val gameInputMarker = File(md3lConfigDir, "gameinput.ok")
+        if (msiFile.isFile && !gameInputMarker.exists()) {
+            val alreadyInstalled = runCatching {
+                val p = ProcessBuilder("reg", "query", "HKLM\\SOFTWARE\\Microsoft\\GameInput")
+                    .redirectErrorStream(true).start()
+                p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                p.exitValue() == 0
+            }.getOrDefault(false)
+            if (alreadyInstalled) {
+                runCatching { gameInputMarker.writeText("system_detected\n", Charsets.UTF_8) }
+            } else {
+                println("[MD3L] 正在安装 GDK GameInput 组件: ${msiFile.absolutePath}")
+                val escapedMsi = msiFile.absolutePath.replace("'", "''")
+                val psCmd = "Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', '\"$escapedMsi\"', '/qb' -Verb RunAs -Wait"
+                val proc = runCatching {
+                    ProcessBuilder("powershell", "-NoProfile", "-Command", psCmd)
+                        .redirectErrorStream(true).start()
+                }.getOrNull()
+                if (proc != null) {
+                    proc.waitFor(120, java.util.concurrent.TimeUnit.SECONDS)
+                    if (proc.exitValue() == 0) {
+                        runCatching { gameInputMarker.writeText("installed_${System.currentTimeMillis()}\n", Charsets.UTF_8) }
+                        println("[MD3L] GameInput 安装完成")
+                    } else {
+                        println("[MD3L] GameInput 安装返回码 ${proc.exitValue()}，继续尝试启动")
+                    }
+                }
+            }
+        }
+
+        // 4. Diagnostic log for Windows App Runtime 8000.* (GDK UI / WinAppSDK)
+        runCatching {
+            val p = ProcessBuilder(
+                "powershell", "-NoProfile", "-Command",
+                "@(Get-AppxPackage -Name '*WinAppRuntime*' | Where-Object { \$_.Version -like '8000.*' }).Count",
+            ).redirectErrorStream(true).start()
+            val cnt = p.inputStream.bufferedReader().readText().trim().toIntOrNull() ?: -1
+            p.waitFor(6, java.util.concurrent.TimeUnit.SECONDS)
+            if (cnt in 0..2) {
+                println("[MD3L] 提示：检测到 WinAppRuntime 8000.* 组件数量=$cnt，若 GDK 启动异常建议安装 Windows App SDK 1.8 运行时")
+            }
+        }
+    }
+
+    /**
+     * 清除目标 EXE 的兼容性“以管理员身份运行 (RUNASADMIN)”标记（参照 BedrockBoot FileCompatibilityChecker）。
+     * RUNASADMIN 会破坏 UWP/GDK COM 激活、Xbox 权限通道与 PreLoad.NET 注入。
+     */
+    private fun clearRunAsAdminFlag(exeFile: File) {
+        if (!exeFile.isFile) return
+        val fullPath = exeFile.absolutePath.replace("'", "''")
+        val s = "\$"
+        val script = """
+            ${s}target = '$fullPath'
+            foreach (${s}hive in @('HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers', 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers')) {
+                if (Test-Path ${s}hive) {
+                    try {
+                        ${s}item = Get-ItemProperty -Path ${s}hive -Name ${s}target -ErrorAction SilentlyContinue
+                        if (${s}item) {
+                            ${s}val = [string]${s}item.${s}target
+                            if (${s}val -match 'RUNASADMIN') {
+                                ${s}cleaned = (${s}val -replace 'RUNASADMIN', '').Trim()
+                                if ([string]::IsNullOrWhiteSpace(${s}cleaned)) {
+                                    Remove-ItemProperty -Path ${s}hive -Name ${s}target -ErrorAction SilentlyContinue
+                                } else {
+                                    Set-ItemProperty -Path ${s}hive -Name ${s}target -Value ${s}cleaned -ErrorAction SilentlyContinue
+                                }
+                            }
+                        }
+                    } catch { }
+                }
+            }
+        """.trimIndent()
+        runCatching {
+            ProcessBuilder("powershell", "-NoProfile", "-Command", script)
+                .redirectErrorStream(true).start()
+                .waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
+        }
     }
 
     private fun injectSkinAndUsername(context: LaunchContext) {
@@ -513,7 +701,11 @@ class BedrockLaunchEngine : ILaunchEngine {
         }.onFailure { println("[MD3L] 注入游戏选项失败: ${it.message}") }
     }
 
-    private fun isGdkVersion(versionId: String): Boolean {
+    fun isGdkDirectory(versionDir: File, versionId: String = versionDir.name): Boolean {
+        return File(versionDir, "MicrosoftGame.Config").isFile || isGdkVersion(versionId)
+    }
+
+    fun isGdkVersion(versionId: String): Boolean {
         val GDK_THRESHOLD = listOf(1, 20, 120, 4)
         val parts = versionId.trim().split(".").mapNotNull { it.toIntOrNull() }
         if (parts.size < 4) return false
@@ -542,19 +734,53 @@ class BedrockLaunchEngine : ILaunchEngine {
             // 再通过 COM 激活（ActivateApplication），使进程带包标识，正版授权才生效。
             // 因此 GDK + MSA 也统一走下方的 launchViaComActivation 路径
 
+            // 清除 RUNASADMIN 兼容标记，保证 COM 激活与 PreLoad.NET 正常执行
+            clearRunAsAdminFlag(File(versionDir, "Minecraft.Windows.exe"))
+
             // 版本隔离：切换 com.mojang Junction
             onProgress?.invoke(30, "正在切换版本存档…")
             val targetProfile = resolveBedrockVersionComMojang(context.minecraftDir, context.version.id)
-            runCatching { switchProfileJunction(targetProfile) }
+            stopRunningMinecraft()
+            // GDK 版本通过 -Register 以 UWP 包身份运行，游戏实际读取
+            // LocalState/games/com.mojang（UWP 标准路径）；同时也可能读取
+            // %APPDATA%\Minecraft Bedrock\users\...（GDK 原生路径）。
+            // 两条路径都必须切换到版本隔离目录，否则会出现存档串用。
+            if (isGdkDirectory(versionDir, versionId)) {
+                val uwpOk = runCatching { switchProfileJunction(targetProfile) }.onFailure {
+                    println("[MD3L] GDK UWP Junction 切换失败: ${it.message}")
+                }.getOrDefault(false)
+                val gdkOk = runCatching { switchGdkProfileJunction(targetProfile, versionId) }.onFailure {
+                    println("[MD3L] GDK 固定路径 Junction 切换失败: ${it.message}")
+                }.getOrDefault(false)
+                if (!uwpOk && !gdkOk) {
+                    println("[MD3L] 警告：GDK 版本存档隔离未完全生效，游戏可能读取共享存档")
+                }
+            } else {
+                runCatching { switchProfileJunction(targetProfile) }
+            }
             println("[MD3L] 版本存档已隔离: ${targetProfile.absolutePath}")
 
-            // 非 GDK 路径额外注入游戏选项（GDK 版本隔离由 Junction 完成，选项注入会干扰）
-            if (!isGdkVersion(versionId)) {
-                injectBedrockGameOptions(targetProfile, context)
-            }
+            runCatching { injectBedrockGameOptions(targetProfile, context) }
+            File(versionDir, "config/md3l/crash").mkdirs()
 
-            // COM 注册 + 激活（GDK 离线 / UWP 通用）
-            return launchViaComActivation(versionDir, versionId)
+            // COM 注册 + 激活（GDK 通用）
+            onProgress?.invoke(35, "正在准备 PreLoad.NET、DLL 模组与 LeviLamina 加载环境…")
+            val injectionPlan = kotlinx.coroutines.runBlocking {
+                runCatching { BedrockDllModManager.prepareForLaunch(versionDir) }
+                    .onFailure { println("[MD3L] 模组预处理警告: ${it.message}") }
+                    .getOrNull()
+            }
+            val startedAt = System.currentTimeMillis()
+            val proc = launchViaComActivation(
+                versionDir = versionDir,
+                versionId = versionId,
+                delayedTargets = injectionPlan?.delayedInjectTargets ?: emptyList(),
+            )
+            kotlin.concurrent.thread(isDaemon = true, name = "md3l-playtime-$versionId") {
+                runCatching { proc.waitFor() }
+                BedrockPackAndWorldManager.recordSessionPlayTime(versionDir, System.currentTimeMillis() - startedAt)
+            }
+            return proc
         }
 
         // 系统已安装的基岩版（未托管版本目录）
@@ -567,6 +793,16 @@ class BedrockLaunchEngine : ILaunchEngine {
         println("[MD3L] COM 系统包激活成功 AUMID=$detectedAumid")
         onProgress?.invoke(95, "已激活，等待游戏进程…")
         return uwpMonitorProcess()
+    }
+
+    private fun stopRunningMinecraft() {
+        runCatching {
+            val script = "Get-Process -Name 'Minecraft.Windows','Minecraft.Windows.exe' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue"
+            ProcessBuilder("powershell", "-NoProfile", "-Command", script)
+                .redirectErrorStream(true).start()
+                .waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+            println("[MD3L] 已停止运行中的 Minecraft 进程（确保 Junction 可切换）")
+        }.onFailure { println("[MD3L] 停止 Minecraft 进程失败（不影响启动）: ${it.message}") }
     }
 
     /**
@@ -598,7 +834,11 @@ class BedrockLaunchEngine : ILaunchEngine {
      * COM 激活通用流程：查找/注册包 → COM 激活 → 驻留监控。
      * GDK 离线版和标准 UWP 版共用此路径，消除冗余代码。
      */
-    private fun launchViaComActivation(versionDir: File, versionId: String): Process {
+    private fun launchViaComActivation(
+        versionDir: File,
+        versionId: String,
+        delayedTargets: List<Pair<File, Int>> = emptyList(),
+    ): Process {
         val manifestFile = File(versionDir, "AppxManifest.xml")
         if (!manifestFile.isFile) throw RuntimeException(
             "版本 $versionId 目录中未找到 AppxManifest.xml。\n目录: ${versionDir.absolutePath}\n\n" +
@@ -611,16 +851,40 @@ class BedrockLaunchEngine : ILaunchEngine {
         val prewarmed = getPrewarmedSlot(versionDir)
         val fastSlot = prewarmed ?: resolveInstalledSelectedVersionSlot(versionDir, packageFile)
         val slot = if (fastSlot != null) {
-            onProgress?.invoke(85, if (prewarmed != null) "预热命中，直接激活…" else "命中已注册槽位，准备激活…")
+            onProgress?.invoke(75, if (prewarmed != null) "预热命中，准备激活游戏…" else "命中已注册槽位，准备激活游戏…")
             fastSlot
         } else {
-            onProgress?.invoke(50, "正在注册应用包…")
+            onProgress?.invoke(55, "正在注册 GDK 应用包…")
             installSelectedVersionPackageSlot(versionDir, packageFile, onProgress)
         }
-        onProgress?.invoke(90, "正在激活游戏进程…")
+
+        val isGdk = isGdkDirectory(versionDir, versionId)
+        val beforePids = ProcessHandle.allProcesses()
+            .filter { it.info().command().orElse("").endsWith("Minecraft.Windows.exe", ignoreCase = true) }
+            .map { it.pid() }
+            .toList()
+            .toSet()
+
+        if (isGdk) {
+            onProgress?.invoke(85, "正在通过系统 Shell 启动 GDK 游戏…")
+            val launchedPid = launchViaExplorerShell(slot.aumid, beforePids, versionDir, timeoutMs = 10_000L)
+            if (launchedPid != null) {
+                println("[MD3L] Explorer Shell 启动 GDK 成功: PID=$launchedPid, AUMID=${slot.aumid}")
+                if (delayedTargets.isNotEmpty()) {
+                    BedrockDllModManager.scheduleDelayedInjections(launchedPid, delayedTargets)
+                }
+                onProgress?.invoke(96, "游戏已启动，正在建立监控…")
+                return monitorMinecraftPid(launchedPid, versionDir)
+            }
+            println("[MD3L] Explorer Shell 未检测到存活的 Minecraft.Windows.exe，尝试 COM 激活备用通道")
+        }
+
+        onProgress?.invoke(90, "正在通过 COM 激活游戏进程…")
         var comActivated = false
+        var activatedPid = 0
         try {
             val pid = activateUwpApplication(slot.aumid)
+            activatedPid = pid
             println("[MD3L] COM 激活成功: PID=$pid, AUMID=${slot.aumid}")
             comActivated = true
         } catch (e: Exception) {
@@ -628,11 +892,22 @@ class BedrockLaunchEngine : ILaunchEngine {
             File(versionDir, ".installed").delete()
             invalidateInstalledPackageFamilyCache()
             invalidatePrewarm(versionDir)
-            onProgress?.invoke(50, "槽位失效，重新注册…")
+            onProgress?.invoke(60, "槽位失效，重新注册应用包…")
             val newSlot = installSelectedVersionPackageSlot(versionDir, packageFile, onProgress)
-            onProgress?.invoke(90, "重注册完成，激活中…")
+            if (isGdk) {
+                val retryPid = launchViaExplorerShell(newSlot.aumid, beforePids, versionDir, timeoutMs = 10_000L)
+                if (retryPid != null) {
+                    if (delayedTargets.isNotEmpty()) {
+                        BedrockDllModManager.scheduleDelayedInjections(retryPid, delayedTargets)
+                    }
+                    onProgress?.invoke(96, "重注册启动成功，正在建立监控…")
+                    return monitorMinecraftPid(retryPid, versionDir)
+                }
+            }
+            onProgress?.invoke(90, "重注册完成，正在激活…")
             try {
                 val pid2 = activateUwpApplication(newSlot.aumid)
+                activatedPid = pid2
                 println("[MD3L] 重注册激活成功: PID=$pid2")
                 comActivated = true
             } catch (e2: Exception) {
@@ -640,35 +915,89 @@ class BedrockLaunchEngine : ILaunchEngine {
             }
         }
 
-        // 验证 COM 激活是否真的产生了 Minecraft.Windows.exe 进程
+        // 验证 COM 激活是否真的产生了稳定存活的 Minecraft.Windows.exe 进程
         if (comActivated) {
-            val deadline = System.currentTimeMillis() + 5000
+            val deadline = System.currentTimeMillis() + 6000
             while (System.currentTimeMillis() < deadline) {
-                val existing = ProcessHandle.allProcesses()
-                    .filter { it.info().command().orElse("").endsWith("Minecraft.Windows.exe") }
-                    .findFirst().orElse(null)
-                if (existing != null) {
-                    println("[MD3L] COM 激活后检测到游戏进程: PID=${existing.pid()}")
-                    onProgress?.invoke(95, "已激活，等待游戏进程…")
-                    return uwpMonitorProcess()
+                val handle = (if (activatedPid > 0) ProcessHandle.of(activatedPid.toLong()).orElse(null) else null)
+                    ?.takeIf { it.isAlive }
+                    ?: findNewMinecraftProcess(beforePids, versionDir)
+                if (handle != null && handle.isAlive) {
+                    Thread.sleep(650)
+                    if (handle.isAlive) {
+                        val livePid = handle.pid()
+                        println("[MD3L] COM 激活后检测到稳定游戏进程: PID=$livePid")
+                        if (delayedTargets.isNotEmpty()) {
+                            BedrockDllModManager.scheduleDelayedInjections(livePid, delayedTargets)
+                        }
+                        onProgress?.invoke(96, "已激活，等待游戏窗口…")
+                        return monitorMinecraftPid(livePid, versionDir)
+                    }
                 }
                 Thread.sleep(200)
             }
-            println("[MD3L] COM 激活返回成功但 5 秒内未出现游戏进程，尝试直接启动 EXE 回退")
+            println("[MD3L] COM 激活后进程未保持存活，切换直接启动 EXE 回退")
         } else {
-            println("[MD3L] COM 激活完全失败，尝试直接启动 EXE 回退")
+            println("[MD3L] COM 激活失败，切换直接启动 EXE 回退")
         }
 
         // 回退：直接启动 Minecraft.Windows.exe
-        onProgress?.invoke(85, "COM 激活未生效，尝试直接启动 EXE…")
-        return launchDirectExe(versionDir, versionId)
+        onProgress?.invoke(88, "正在直接启动 Minecraft.Windows.exe…")
+        return launchDirectExe(versionDir, versionId, delayedTargets)
+    }
+
+    private fun launchViaExplorerShell(
+        aumid: String,
+        beforePids: Set<Long>,
+        versionDir: File,
+        timeoutMs: Long,
+    ): Long? {
+        runCatching {
+            ProcessBuilder("explorer.exe", "shell:AppsFolder\\$aumid").start()
+        }.onFailure {
+            println("[MD3L] Explorer Shell 启动异常: ${it.message}")
+            return null
+        }
+
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val handle = findNewMinecraftProcess(beforePids, versionDir)
+            if (handle != null && handle.isAlive) {
+                Thread.sleep(650)
+                if (handle.isAlive) return handle.pid()
+            }
+            Thread.sleep(200)
+        }
+        return null
+    }
+
+    private fun findNewMinecraftProcess(beforePids: Set<Long>, versionDir: File?): ProcessHandle? {
+        val all = ProcessHandle.allProcesses()
+            .filter {
+                val cmd = it.info().command().orElse("")
+                cmd.endsWith("Minecraft.Windows.exe", ignoreCase = true)
+            }
+            .filter { !beforePids.contains(it.pid()) && it.isAlive }
+            .toList()
+        if (all.isEmpty()) return null
+        if (versionDir != null) {
+            val prefix = versionDir.absolutePath.trimEnd('\\', '/').lowercase()
+            all.firstOrNull {
+                it.info().command().orElse("").lowercase().startsWith(prefix)
+            }?.let { return it }
+        }
+        return all.first()
     }
 
     /**
      * 直接启动 Minecraft.Windows.exe 作为 COM 激活失败的回退方案。
      * FullTrust 应用（非纯沙箱 UWP）允许裸 exe 运行。
      */
-    private fun launchDirectExe(versionDir: File, versionId: String): Process {
+    private fun launchDirectExe(
+        versionDir: File,
+        versionId: String,
+        delayedTargets: List<Pair<File, Int>> = emptyList(),
+    ): Process {
         val exeFile = File(versionDir, "Minecraft.Windows.exe")
         if (!exeFile.isFile) throw RuntimeException(
             "基岩版 $versionId 无法启动：未找到 Minecraft.Windows.exe。\n" +
@@ -683,7 +1012,105 @@ class BedrockLaunchEngine : ILaunchEngine {
         pb.start()
         println("[MD3L] 直接启动 EXE 回退完成: ${exeFile.absolutePath}")
         onProgress?.invoke(95, "已启动，等待游戏进程…")
-        return waitForMinecraftProcess(beforePids, timeoutMs = 30_000)
+        return waitForMinecraftProcess(beforePids, timeoutMs = 30_000, delayedTargets = delayedTargets)
+    }
+
+    private fun monitorMinecraftPid(pid: Long, versionDir: File? = null): Process =
+        Win32NativeProcessMonitor(pid, versionDir)
+
+    /**
+     * In-JVM Win32 进程监视器（参照 BedrockBoot GameCrashReportWatcher）：
+     * 直接持有 Windows 句柄等待真实退出码，彻底消除 PowerShell 冷启动延迟与误报 exit 1。
+     */
+    private class Win32NativeProcessMonitor(
+        private val pid: Long,
+        private val versionDir: File?,
+    ) : Process() {
+
+        private val pipeOut = java.io.PipedOutputStream()
+        private val pipeIn = java.io.PipedInputStream(pipeOut, 16 * 1024)
+        private val emptyErr = java.io.ByteArrayInputStream(ByteArray(0))
+        private val closedOut = java.io.ByteArrayOutputStream()
+        private val doneLatch = java.util.concurrent.CountDownLatch(1)
+        @Volatile
+        private var exitCodeValue = 0
+
+        init {
+            kotlin.concurrent.thread(isDaemon = true, name = "md3l-mc-watch-$pid") {
+                val writer = pipeOut.bufferedWriter(Charsets.UTF_8)
+                try {
+                    writer.appendLine("[MD3L] 正在监视 Minecraft.Windows.exe (PID=$pid)")
+                    versionDir?.let { writer.appendLine("[MD3L] 实例目录: ${it.absolutePath}") }
+                    writer.flush()
+
+                    val k32 = Kernel32.INSTANCE
+                    val access = WinNT.SYNCHRONIZE or WinNT.PROCESS_QUERY_LIMITED_INFORMATION
+                    val handle = k32.OpenProcess(access, false, pid.toInt())
+                    if (handle != null) {
+                        try {
+                            k32.WaitForSingleObject(handle, WinBase.INFINITE)
+                            val codeRef = IntByReference()
+                            exitCodeValue = if (k32.GetExitCodeProcess(handle, codeRef)) codeRef.value else 0
+                        } finally {
+                            k32.CloseHandle(handle)
+                        }
+                    } else {
+                        // 回退到 ProcessHandle 等待
+                        ProcessHandle.of(pid).ifPresent { it.onExit().join() }
+                        exitCodeValue = 0
+                    }
+
+                    writer.appendLine("[MD3L] 游戏进程已退出 (PID=$pid, exitCode=$exitCodeValue / 0x${Integer.toHexString(exitCodeValue)})")
+                    if (exitCodeValue != 0 && versionDir != null) {
+                        val crashDirs = listOf(File(versionDir, "config/md3l/crash"), File(versionDir, "logs/crash-reports"))
+                        val recentDump = crashDirs.filter { it.isDirectory }
+                            .flatMap { it.listFiles()?.toList().orEmpty() }
+                            .filter { it.isFile && (it.name.endsWith(".txt", true) || it.name.endsWith(".log", true)) }
+                            .maxByOrNull { it.lastModified() }
+                        if (recentDump != null && System.currentTimeMillis() - recentDump.lastModified() < 60_000L) {
+                            writer.appendLine("[MD3L] 发现崩溃报告: ${recentDump.absolutePath}")
+                            runCatching {
+                                recentDump.readLines(Charsets.UTF_8).take(20).forEach { writer.appendLine(it) }
+                            }
+                        }
+                    }
+                    writer.flush()
+                } catch (e: Throwable) {
+                    runCatching { writer.appendLine("[MD3L] 进程监视异常: ${e.message}"); writer.flush() }
+                } finally {
+                    runCatching { writer.close() }
+                    doneLatch.countDown()
+                }
+            }
+        }
+
+        override fun getOutputStream(): java.io.OutputStream = closedOut
+        override fun getInputStream(): InputStream = pipeIn
+        override fun getErrorStream(): InputStream = emptyErr
+
+        override fun waitFor(): Int {
+            doneLatch.await()
+            return exitCodeValue
+        }
+
+        override fun waitFor(timeout: Long, unit: java.util.concurrent.TimeUnit): Boolean =
+            doneLatch.await(timeout, unit)
+
+        override fun exitValue(): Int {
+            if (doneLatch.count > 0L) throw IllegalThreadStateException("Process still running")
+            return exitCodeValue
+        }
+
+        override fun destroy() {
+            ProcessHandle.of(pid).ifPresent { it.destroy() }
+        }
+
+        override fun destroyForcibly(): Process {
+            ProcessHandle.of(pid).ifPresent { it.destroyForcibly() }
+            return this
+        }
+
+        override fun isAlive(): Boolean = doneLatch.count > 0L
     }
 
     private fun uwpMonitorProcess(): Process {
@@ -701,7 +1128,11 @@ class BedrockLaunchEngine : ILaunchEngine {
             .redirectErrorStream(true).start()
     }
 
-    private fun waitForMinecraftProcess(beforePids: List<Long>, timeoutMs: Long): Process {
+    private fun waitForMinecraftProcess(
+        beforePids: List<Long>,
+        timeoutMs: Long,
+        delayedTargets: List<Pair<File, Int>> = emptyList(),
+    ): Process {
         val deadline = System.currentTimeMillis() + timeoutMs
         var mcHandle: ProcessHandle? = null
         while (System.currentTimeMillis() < deadline) {
@@ -715,14 +1146,11 @@ class BedrockLaunchEngine : ILaunchEngine {
         val foundHandle = mcHandle
             ?: throw RuntimeException("等待 Minecraft.Windows.exe 超时（${timeoutMs / 1000}s），游戏未能启动。")
         println("[MD3L] 游戏进程已就绪: PID=${foundHandle.pid()}")
+        if (delayedTargets.isNotEmpty()) {
+            BedrockDllModManager.scheduleDelayedInjections(foundHandle.pid(), delayedTargets)
+        }
         onProgress?.invoke(100, "游戏已启动")
-        // 轻量驻留：仅等待进程退出
-        val sentinelScript = """
-            Wait-Process -Id ${foundHandle.pid()} -ErrorAction SilentlyContinue
-        """.trimIndent()
-        val sentinel = ProcessBuilder("powershell", "-NoProfile", "-Command", sentinelScript)
-            .redirectErrorStream(true).start()
-        return sentinel
+        return monitorMinecraftPid(foundHandle.pid(), null)
     }
 
     suspend fun installBedrockVersion(bundleFile: File, version: String) = withContext(Dispatchers.IO) {
@@ -1215,7 +1643,7 @@ class BedrockLaunchEngine : ILaunchEngine {
     }
 
     // vtable: [0]QueryInterface [1]AddRef [2]Release [3]ActivateApplication [4]ActivateForFile [5]ActivateForProtocol
-    private fun activateUwpApplication(aumid: String): Int {
+    private fun activateUwpApplication(aumid: String, arguments: String = ""): Int {
         Ole32.INSTANCE.CoInitializeEx(Pointer.NULL, Ole32.COINIT_APARTMENTTHREADED)
         try {
             val pUnknown = PointerByReference()
@@ -1244,7 +1672,7 @@ class BedrockLaunchEngine : ILaunchEngine {
                     arrayOf(
                         pAAM,           // this 指针
                         aumidWStr,      // appUserModelId
-                        WString(""),    // arguments (空)
+                        WString(arguments), // arguments
                         0,              // ACTIVATEOPTIONS = AO_NONE
                         pidRef.pointer, // out processId
                     )

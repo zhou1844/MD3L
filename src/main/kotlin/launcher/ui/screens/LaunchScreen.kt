@@ -687,7 +687,7 @@ fun LaunchScreen() {
                                     onClick = {
                                         scope.launch {
                                             try {
-                                                AccountRepository.refreshSkin(acct.uuid)
+                                                AccountRepository.refreshAccount(acct.uuid)
                                             } catch (_: Exception) {}
                                         }
                                     },
@@ -726,7 +726,38 @@ fun LaunchScreen() {
                     }
                     is RefreshState.Failed -> {
                         Spacer(Modifier.height(4.dp))
-                        Text(rs.message, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                rs.message,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            if (rs.needsReauth) {
+                                TextButton(
+                                    onClick = {
+                                        showMsAuthDialog = true
+                                        authError = ""
+                                        deviceCodeInfo = null
+                                        scope.launch {
+                                            try {
+                                                deviceCodeInfo = AuthManager.requestDeviceCode()
+                                            } catch (e: Exception) {
+                                                authError = if (isEn) "Failed to get device code: ${e.message}" else "获取设备码失败: ${e.message}"
+                                            }
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                ) {
+                                    Icon(Icons.Filled.Security, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (isEn) "Re-authorize Microsoft" else "重新验证微软账号", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
                     }
                     else -> {}
                 }
@@ -891,19 +922,33 @@ fun LaunchScreen() {
                                 drawArc(
                                     color = primaryColor,
                                     startAngle = progressRotation.value - 90f,
-                                    sweepAngle = sweep.coerceAtLeast(5f),
+                                    sweepAngle = sweep.coerceAtLeast(8f),
                                     useCenter = false,
                                     topLeft = Offset(strokeWidth / 2f, strokeWidth / 2f),
                                     size = Size(size.width - strokeWidth, size.height - strokeWidth),
                                     style = Stroke(width = strokeWidth, cap = StrokeCap.Round),
                                 )
                             }
+                            Text(
+                                "$launchProgress%",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Black),
+                                color = primaryColor,
+                            )
                         }
 
-                        Spacer(Modifier.height(12.dp))
+                        Spacer(Modifier.height(10.dp))
+
+                        LinearProgressIndicator(
+                            progress = { animatedProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(0.72f).height(5.dp).clip(RoundedCornerShape(999.dp)),
+                            color = primaryColor,
+                            trackColor = primaryColor.copy(alpha = 0.14f),
+                        )
+
+                        Spacer(Modifier.height(8.dp))
 
                         Text(
-                            "启动进度 $launchProgress%",
+                            if (isEn) "Launching $launchProgress%" else "正在启动 $launchProgress%",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = primaryColor,
                         )
@@ -1216,9 +1261,10 @@ fun LaunchScreen() {
                                     try {
                                         val engine = BedrockLaunchEngine()
 
-                                        // Step 1: 检查运行库
-                                        LaunchState.updateProgress(10, "正在检查 VCLibs 运行库…")
-                                        withContext(Dispatchers.IO) { engine.checkRuntime() }
+                                        // Step 1: 检查 GDK / UWP 运行库与 GameInput / GamingServices
+                                        LaunchState.updateProgress(10, "正在检查运行库与游戏服务…")
+                                        val verDirFile = ver.versionDir.takeIf { it.isNotBlank() }?.let { java.io.File(it) }
+                                        withContext(Dispatchers.IO) { engine.checkRuntime(verDirFile) }
                                         LaunchState.updateProgress(20, "运行库检查通过")
 
                                         // Step 2: 加载设置
@@ -1376,7 +1422,7 @@ fun LaunchScreen() {
                             globalLaunching -> {
                                 CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = LocalContentColor.current)
                                 Spacer(Modifier.width(8.dp))
-                                Text(if (isEn) "Launching…" else "启动中…")
+                                Text(if (isEn) "Launching $launchProgress%…" else "启动中 $launchProgress%…")
                             }
                             gameRunning -> {
                                 Icon(Icons.Filled.SportsEsports, contentDescription = null, modifier = Modifier.size(20.dp))

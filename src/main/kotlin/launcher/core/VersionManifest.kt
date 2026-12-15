@@ -41,7 +41,7 @@ object VersionManifest {
     private val json = Json { ignoreUnknownKeys = true }
 
     private val cacheFile: File by lazy {
-        File(System.getProperty("user.home"), ".craftlauncher/cache/version_manifest.json").also {
+        File(LauncherDirs.dataDir, "cache/version_manifest.json").also {
             it.parentFile?.mkdirs()
         }
     }

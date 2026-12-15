@@ -45,6 +45,7 @@ private object ModScreenState {
     val searchQuery = mutableStateOf("")
     val projects = mutableStateOf<List<UnifiedProjectItem>>(emptyList())
     val cfProjects = mutableStateOf<List<CfBedrockProject>>(emptyList())
+    val leviMods = mutableStateOf<List<BedrockLeviLaminaManager.LeviModSummary>>(emptyList())
     val isLoading = mutableStateOf(false)
     val selectedEdition = mutableStateOf("java")
     val selectedType = mutableStateOf("mod")
@@ -81,6 +82,7 @@ fun ModScreen() {
     var searchQuery by ModScreenState.searchQuery
     var projects by ModScreenState.projects
     var cfProjects by ModScreenState.cfProjects
+    var leviMods by ModScreenState.leviMods
     var isLoading by ModScreenState.isLoading
     var selectedEdition by ModScreenState.selectedEdition
     var selectedType by ModScreenState.selectedType
@@ -169,9 +171,23 @@ fun ModScreen() {
         scope.launch {
             try {
                 if (selectedEdition == "bedrock") {
-                    val result = BedrockResourceApi.search(query = searchQuery, contentType = bedrockType, gameVersion = bedrockVersionFilter)
-                    cfProjects = result
-                    if (result.isEmpty() && searchQuery.isBlank()) loadError = "暂无结果，请检查网络或稍后重试"
+                    when (bedrockType) {
+                        "levilamina" -> {
+                            val all = BedrockLeviLaminaManager.fetchModsIndex()
+                            val kw = searchQuery.trim().lowercase()
+                            val filtered = if (kw.isBlank()) all else all.filter {
+                                kw in it.name.lowercase() || kw in it.description.lowercase() || kw in it.id.lowercase() ||
+                                    it.tags.any { t -> kw in t.lowercase() }
+                            }
+                            leviMods = filtered
+                            if (filtered.isEmpty() && kw.isBlank()) loadError = "暂无 LeviLamina 模组数据，请检查网络"
+                        }
+                        else -> {
+                            val result = BedrockResourceApi.search(query = searchQuery, contentType = bedrockType, gameVersion = bedrockVersionFilter)
+                            cfProjects = result
+                            if (result.isEmpty() && searchQuery.isBlank()) loadError = "暂无结果，请检查网络或稍后重试"
+                        }
+                    }
                 } else {
                     val facets = buildList {
                         if (mcVersionFilter.isNotBlank()) add("""["versions:$mcVersionFilter"]""")
@@ -230,7 +246,10 @@ fun ModScreen() {
                                     selectedEdition = edition; searchQuery = ""; isLoading = true
                                     scope.launch {
                                         if (edition == "bedrock") {
-                                            cfProjects = BedrockResourceApi.search("", bedrockType, gameVersion = bedrockVersionFilter)
+                                            when (bedrockType) {
+                                                "levilamina" -> leviMods = BedrockLeviLaminaManager.fetchModsIndex()
+                                                else -> cfProjects = BedrockResourceApi.search("", bedrockType, gameVersion = bedrockVersionFilter)
+                                            }
                                         } else {
                                             val mr = ModrinthApi.search("", selectedType)
                                             val cf = if (selectedType == "mod") ModrinthApi.searchCurseForge("", selectedType) else emptyList()
@@ -379,13 +398,26 @@ fun ModScreen() {
         } else {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 val types = if (isEn)
-                    listOf("addon" to "Addon", "texture_pack" to "Texture", "map" to "Maps", "skin" to "Skins")
-                else listOf("addon" to "Addon", "texture_pack" to "材质包", "map" to "地图", "skin" to "皮肤")
+                    listOf(
+                        "addon" to "Addon",
+                        "texture_pack" to "Texture",
+                        "map" to "Maps",
+                        "skin" to "Skins",
+                        "script" to "Scripts",
+                        "levilamina" to "LeviLamina",
+                    )
+                else listOf(
+                    "addon" to "Addon",
+                    "texture_pack" to "材质包",
+                    "map" to "地图",
+                    "skin" to "皮肤",
+                    "script" to "脚本",
+                    "levilamina" to "LeviLamina",
+                )
                 items(types) { (type, label) ->
                     ModPill(label = label, selected = bedrockType == type, primary = true) {
                         if (bedrockType != type) {
-                            bedrockType = type; isLoading = true
-                            scope.launch { cfProjects = BedrockResourceApi.search(searchQuery, type, gameVersion = bedrockVersionFilter); isLoading = false }
+                            bedrockType = type; doSearch()
                         }
                     }
                 }
@@ -422,12 +454,25 @@ fun ModScreen() {
                     }
                 }
             } else if (selectedEdition == "bedrock") {
-                if (cfProjects.isEmpty()) ModEmptyState(isEn)
-                else Box(Modifier.fillMaxSize()) {
-                    LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize().padding(end = 8.dp)) {
-                        items(cfProjects, key = { it.modId }) { CfProjectCard(it) }
+                when (bedrockType) {
+                    "levilamina" -> {
+                        if (leviMods.isEmpty()) ModEmptyState(isEn)
+                        else Box(Modifier.fillMaxSize()) {
+                            LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize().padding(end = 8.dp)) {
+                                items(leviMods, key = { it.id }) { mod -> LeviModListCard(mod) }
+                            }
+                            VerticalScrollbar(rememberScrollbarAdapter(listState), Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                        }
                     }
-                    VerticalScrollbar(rememberScrollbarAdapter(listState), Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                    else -> {
+                        if (cfProjects.isEmpty()) ModEmptyState(isEn)
+                        else Box(Modifier.fillMaxSize()) {
+                            LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize().padding(end = 8.dp)) {
+                                items(cfProjects, key = { it.modId }) { CfProjectCard(it) }
+                            }
+                            VerticalScrollbar(rememberScrollbarAdapter(listState), Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                        }
+                    }
                 }
             } else {
                 if (projects.isEmpty()) ModEmptyState(isEn)
@@ -538,6 +583,39 @@ private fun UnifiedProjectCard(project: UnifiedProjectItem, edition: String, con
                     if (project.downloads >= 0) MetaChip(icon = Icons.Filled.Download, text = formatDl(project.downloads))
                     if (project.author.isNotBlank()) MetaChip(icon = Icons.Filled.Person, text = project.author)
                     if (project.categories.isNotEmpty()) MetaChip(icon = Icons.Filled.Label, text = project.categories.first())
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Icon(Icons.Filled.ArrowForwardIos, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f), modifier = Modifier.size(14.dp))
+        }
+    }
+}
+
+@Composable
+private fun LeviModListCard(mod: BedrockLeviLaminaManager.LeviModSummary) {
+    ElevatedCard(
+        onClick = { Navigator.navigate(Route.LeviModDetail(mod)) },
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier.fillMaxWidth(),
+        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 2.dp),
+        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+    ) {
+        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            BedrockNetIcon(mod.logo, size = 56)
+            Spacer(Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(mod.name, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Spacer(Modifier.width(6.dp))
+                    SourceBadge("LeviLamina", isCf = false)
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(mod.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (mod.stars > 0) MetaChip(icon = Icons.Filled.Star, text = "${mod.stars}")
+                    if (mod.owner.isNotBlank()) MetaChip(icon = Icons.Filled.Person, text = mod.owner)
+                    if (mod.tags.isNotEmpty()) MetaChip(icon = Icons.Filled.Label, text = mod.tags.first())
                 }
             }
             Spacer(Modifier.width(8.dp))

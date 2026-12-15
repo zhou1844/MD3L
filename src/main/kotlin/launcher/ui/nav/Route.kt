@@ -1,5 +1,7 @@
 package launcher.ui.nav
 
+import launcher.core.BedrockDllModManager
+import launcher.core.BedrockLeviLaminaManager
 import launcher.core.CfBedrockProject
 import launcher.core.ModrinthProject
 import launcher.core.RemoteVersion
@@ -24,6 +26,9 @@ sealed class Route {
     data object Log : Route()
     data class BedrockPackManager(val versionId: String, val versionDir: String, val packType: String) : Route() // packType: behavior_packs | resource_packs
     data class BedrockWorldManager(val versionId: String, val versionDir: String) : Route()
+    data class BedrockModManager(val versionId: String, val versionDir: String) : Route()
+    data class LeviModDetail(val mod: BedrockLeviLaminaManager.LeviModSummary) : Route()
+    data class DllModDetail(val mod: BedrockDllModManager.RemoteDllMod) : Route()
     data class JavaModManager(val versionId: String, val versionDir: String) : Route()
 }
 
@@ -31,12 +36,13 @@ fun Route.primaryTab(): Screen = when (this) {
     is Route.Launch -> Screen.Launch
     is Route.Versions -> Screen.Versions
     is Route.Download, is Route.VersionDetail, is Route.BedrockVersionDetail, is Route.DownloadManager -> Screen.Download
-    is Route.Mods, is Route.BedrockMods, is Route.ModDetail, is Route.CfBedrockDetail -> Screen.Mods
+    is Route.Mods, is Route.BedrockMods, is Route.ModDetail, is Route.CfBedrockDetail, is Route.LeviModDetail, is Route.DllModDetail -> Screen.Mods
     is Route.Multiplayer -> Screen.Multiplayer
     is Route.Settings -> Screen.Settings
     is Route.Log -> Screen.Log
     is Route.BedrockPackManager -> Screen.Versions
     is Route.BedrockWorldManager -> Screen.Versions
+    is Route.BedrockModManager -> Screen.Versions
     is Route.JavaModManager -> Screen.Versions
 }
 

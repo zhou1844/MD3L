@@ -1335,7 +1335,7 @@ class JavaLaunchEngine : ILaunchEngine {
 
     private fun fetchAndSaveVanillaJson(mcVersion: String, vanillaDir: File, vanillaJson: File): Boolean {
         // 先尝试读取本地缓存的 manifest
-        val manifestCache = File(System.getProperty("user.home"), ".craftlauncher/cache/version_manifest.json")
+        val manifestCache = File(LauncherDirs.dataDir, "cache/version_manifest.json")
         val manifestUrls = listOf(
             "https://bmclapi2.bangbang93.com/mc/game/version_manifest_v2.json",
             "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",

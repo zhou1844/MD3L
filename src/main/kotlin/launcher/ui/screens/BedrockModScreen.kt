@@ -24,7 +24,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import launcher.core.AppSettings
+import launcher.core.BedrockDllModManager
 import launcher.core.BedrockLaunchEngine
+import launcher.core.BedrockLeviLaminaManager
 import launcher.core.BedrockResourceApi
 import launcher.core.CfBedrockFile
 import launcher.core.CfBedrockProject
@@ -42,6 +44,7 @@ import org.jetbrains.skia.Image as SkiaImage
 private object BedrockModState {
     val searchQuery = mutableStateOf("")
     val projects = mutableStateOf<List<CfBedrockProject>>(emptyList())
+    val leviMods = mutableStateOf<List<BedrockLeviLaminaManager.LeviModSummary>>(emptyList())
     val isLoading = mutableStateOf(false)
     val selectedType = mutableStateOf("addon")
     val isInitialLoad = mutableStateOf(true)
@@ -55,19 +58,24 @@ fun BedrockModScreen() {
     val scope = rememberCoroutineScope()
     val isEn = launcher.ui.theme.ThemeState.language == "en"
     var comMojangDir by remember { mutableStateOf<File?>(null) }
+    var defaultTargetInstance by remember { mutableStateOf<launcher.core.LocalVersion?>(null) }
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             val s = AppSettings.load()
-            val lastId = s.lastVersionId
-            if (s.minecraftDir.isNotBlank() && lastId.isNotBlank()) {
-                runCatching {
-                    comMojangDir = BedrockLaunchEngine().resolveActiveComMojangPublic(s.minecraftDir, lastId)
-                }
+            val inst = launcher.core.BedrockPackAndWorldManager.resolveDefaultBedrockInstance(s.minecraftDir)
+            defaultTargetInstance = inst
+            if (inst != null) {
+                comMojangDir = launcher.core.BedrockPackAndWorldManager.resolveComMojangDir(
+                    minecraftDir = s.minecraftDir,
+                    versionId = inst.id,
+                    versionDir = File(inst.versionDir),
+                )
             }
         }
     }
     var searchQuery by BedrockModState.searchQuery
     var projects by BedrockModState.projects
+    var leviMods by BedrockModState.leviMods
     var isLoading by BedrockModState.isLoading
     var selectedType by BedrockModState.selectedType
     var isInitialLoad by BedrockModState.isInitialLoad
@@ -82,19 +90,31 @@ fun BedrockModScreen() {
         }
         isLoading = true
         scope.launch {
-            val result = BedrockResourceApi.search(
-                query = searchQuery,
-                contentType = selectedType,
-                limit = 30,
-                index = if (resetPage) 0 else pageIndex,
-            )
-            if (resetPage) {
-                projects = result
-            } else {
-                projects = projects + result
-                pageIndex += result.size
+            when (selectedType) {
+                "levilamina" -> {
+                    val all = BedrockLeviLaminaManager.fetchModsIndex()
+                    val kw = searchQuery.trim().lowercase()
+                    leviMods = if (kw.isBlank()) all else all.filter {
+                        kw in it.name.lowercase() || kw in it.description.lowercase() || kw in it.id.lowercase()
+                    }
+                    hasMore = false
+                }
+                else -> {
+                    val result = BedrockResourceApi.search(
+                        query = searchQuery,
+                        contentType = selectedType,
+                        limit = 30,
+                        index = if (resetPage) 0 else pageIndex,
+                    )
+                    if (resetPage) {
+                        projects = result
+                    } else {
+                        projects = projects + result
+                        pageIndex += result.size
+                    }
+                    hasMore = result.size == 30
+                }
             }
-            hasMore = result.size == 30
             isLoading = false
             isInitialLoad = false
         }
@@ -129,7 +149,21 @@ fun BedrockModScreen() {
 
         // 类型选择 chip
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            (if (isEn) listOf("addon" to "Addon", "texture_pack" to "Texture Packs", "map" to "Maps", "skin" to "Skins") else listOf("addon" to "Addon", "texture_pack" to "资源包", "map" to "地图", "skin" to "皮肤")).forEach { (type, label) ->
+            (if (isEn) listOf(
+                "addon" to "Addon",
+                "texture_pack" to "Texture Packs",
+                "map" to "Maps",
+                "skin" to "Skins",
+                "script" to "Scripts",
+                "levilamina" to "LeviLamina",
+            ) else listOf(
+                "addon" to "Addon",
+                "texture_pack" to "资源包",
+                "map" to "地图",
+                "skin" to "皮肤",
+                "script" to "脚本",
+                "levilamina" to "LeviLamina",
+            )).forEach { (type, label) ->
                 FilterChip(
                     selected = selectedType == type,
                     onClick = { selectedType = type; doSearch() },
@@ -182,13 +216,17 @@ fun BedrockModScreen() {
         Spacer(Modifier.height(8.dp))
 
         // 列表
+        val currentEmpty = when (selectedType) {
+            "levilamina" -> leviMods.isEmpty()
+            else -> projects.isEmpty()
+        }
         when {
-            isLoading && projects.isEmpty() -> {
+            isLoading && currentEmpty -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(modifier = Modifier.size(36.dp))
                 }
             }
-            projects.isEmpty() -> {
+            currentEmpty -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
@@ -209,17 +247,39 @@ fun BedrockModScreen() {
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize().padding(end = 8.dp),
                     ) {
-                        items(projects, key = { it.modId }) { project ->
-                            CfBedrockProjectCard(project, comMojangDir, isEn)
-                        }
-                        if (hasMore) {
-                            item {
-                                Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
-                                    if (isLoading) {
-                                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                                    } else {
-                                        FilledTonalButton(onClick = { doSearch(resetPage = false) }, shape = RoundedCornerShape(10.dp)) {
-                                            Text(if (isEn) "Load more" else "加载更多", style = MaterialTheme.typography.labelMedium)
+                        when (selectedType) {
+                            "levilamina" -> items(leviMods, key = { it.id }) { mod ->
+                                ElevatedCard(
+                                    onClick = { Navigator.navigate(Route.LeviModDetail(mod)) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                                ) {
+                                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        BedrockNetIcon(mod.logo, size = 44)
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(mod.name, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
+                                            Text(mod.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        Icon(Icons.Filled.ArrowForwardIos, null, modifier = Modifier.size(14.dp))
+                                    }
+                                }
+                            }
+                            else -> {
+                                items(projects, key = { it.modId }) { project ->
+                                    CfBedrockProjectCard(project, comMojangDir, defaultTargetInstance, isEn)
+                                }
+                                if (hasMore) {
+                                    item {
+                                        Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
+                                            if (isLoading) {
+                                                CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                                            } else {
+                                                FilledTonalButton(onClick = { doSearch(resetPage = false) }, shape = RoundedCornerShape(10.dp)) {
+                                                    Text(if (isEn) "Load more" else "加载更多", style = MaterialTheme.typography.labelMedium)
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -237,7 +297,12 @@ fun BedrockModScreen() {
 }
 
 @Composable
-private fun CfBedrockProjectCard(project: CfBedrockProject, comMojangDir: File?, isEn: Boolean = false) {
+private fun CfBedrockProjectCard(
+    project: CfBedrockProject,
+    comMojangDir: File?,
+    defaultTargetInstance: launcher.core.LocalVersion? = null,
+    isEn: Boolean = false,
+) {
     val scope = rememberCoroutineScope()
     var showFiles by remember { mutableStateOf(false) }
     var files by remember { mutableStateOf<List<CfBedrockFile>>(emptyList()) }
@@ -410,6 +475,7 @@ private fun CfBedrockProjectCard(project: CfBedrockProject, comMojangDir: File?,
                                             fileName = file.fileName.ifBlank { "bedrock-pack.mcaddon" },
                                             contentType = project.contentType,
                                             comMojangDir = comMojangDir,
+                                            targetInstance = defaultTargetInstance,
                                             onProgress = { p -> downloadProgress = p },
                                         )
                                         downloading = false
@@ -535,88 +601,31 @@ private suspend fun downloadCfFile(
     fileName: String,
     contentType: String = "",
     comMojangDir: File? = null,
+    targetInstance: launcher.core.LocalVersion? = null,
     onProgress: (Float) -> Unit,
 ): String {
-    return withContext(Dispatchers.IO) {
-        try {
-            val tmpDir = File(System.getProperty("java.io.tmpdir"), "md3l_cf_${System.nanoTime()}")
-            tmpDir.mkdirs()
-            val dest = File(tmpDir, fileName)
-
-            val proc = ProcessBuilder(
-                "curl.exe", "-L", "-s",
-                "--connect-timeout", "15", "--max-time", "300",
-                "-o", dest.absolutePath, url,
-            ).redirectErrorStream(true).start()
-
-            val pollJob = kotlinx.coroutines.GlobalScope.launch(Dispatchers.IO) {
-                while (true) {
-                    kotlinx.coroutines.delay(300)
-                    onProgress(-1f)
-                }
-            }
-            proc.waitFor()
-            pollJob.cancel()
-
-            if (proc.exitValue() != 0 || !dest.exists() || dest.length() == 0L) {
-                return@withContext "下载失败，请在浏览器打开"
-            }
-
-            onProgress(1f)
-
-            val ext = dest.extension.lowercase()
-            val mojang = comMojangDir
-
-            if (mojang == null) {
-                val fallback = File(System.getProperty("user.home"), "Downloads/$fileName")
-                dest.copyTo(fallback, overwrite = true)
-                return@withContext "✓ 已保存到 ${fallback.absolutePath}（未检测到基岩版版本，无法自动导入）"
-            }
-
-            when (ext) {
-                "mcaddon", "mcpack" -> {
-                    BedrockLaunchEngine().injectAddon(dest.absolutePath, mojang)
-                    "✓ 已导入到 ${mojang.absolutePath}"
-                }
-                "mcworld", "mctemplate" -> {
-                    val worldsDir = File(mojang, "minecraftWorlds")
-                    worldsDir.mkdirs()
-                    val worldName = dest.nameWithoutExtension
-                    val worldDest = File(worldsDir, worldName).let { base ->
-                        var candidate = base
-                        var idx = 1
-                        while (candidate.exists()) { candidate = File(worldsDir, "${worldName}_$idx"); idx++ }
-                        candidate
-                    }
-                    worldDest.mkdirs()
-                    ZipInputStream(dest.inputStream().buffered()).use { zis ->
-                        var entry = zis.nextEntry
-                        while (entry != null) {
-                            if (!entry.isDirectory) {
-                                val outFile = File(worldDest, entry.name)
-                                outFile.parentFile?.mkdirs()
-                                outFile.outputStream().use { zis.copyTo(it) }
-                            }
-                            zis.closeEntry()
-                            entry = zis.nextEntry
-                        }
-                    }
-                    "✓ 地图「${worldDest.name}」已导入"
-                }
-                "zip" -> {
-                    BedrockLaunchEngine().injectAddon(dest.absolutePath, mojang)
-                    "✓ 已导入到 ${mojang.absolutePath}"
-                }
-                else -> {
-                    val fallback = File(System.getProperty("user.home"), "Downloads/$fileName")
-                    dest.copyTo(fallback, overwrite = true)
-                    "✓ 已保存到 ${fallback.absolutePath}"
-                }
-            }
-        } catch (e: Exception) {
-            "导入失败: ${e.message}"
-        }
+    val deferred = kotlinx.coroutines.CompletableDeferred<String>()
+    val settings = withContext(Dispatchers.IO) { AppSettings.load() }
+    val resolvedTarget = targetInstance ?: withContext(Dispatchers.IO) {
+        launcher.core.BedrockPackAndWorldManager.resolveDefaultBedrockInstance(settings.minecraftDir)
     }
+    launcher.core.ResourceDownloadManager.enqueueBedrockPackage(
+        taskName = fileName,
+        files = listOf(launcher.core.ResourceDownloadManager.BedrockPackageEntry(url = url, fileName = fileName)),
+        contentType = contentType,
+        targetVersion = resolvedTarget,
+        minecraftDir = settings.minecraftDir,
+        onProgress = onProgress,
+        onComplete = { res ->
+            deferred.complete(
+                res.fold(
+                    onSuccess = { it },
+                    onFailure = { "下载/导入失败: ${it.message}" },
+                )
+            )
+        },
+    )
+    return deferred.await()
 }
 
 private fun formatCfDl(c: Long): String = when {

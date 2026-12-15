@@ -556,6 +556,21 @@ fun VersionScreen() {
                         Spacer(Modifier.width(4.dp))
                         Text(if (isEn) "World Manager" else "地图管理")
                     }
+                    Spacer(Modifier.height(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            showSheet = false
+                            launcher.ui.layout.Navigator.navigate(
+                                launcher.ui.nav.Route.BedrockModManager(ver.id, ver.versionDir)
+                            )
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Filled.Memory, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isEn) "DLL & LeviLamina Mods" else "DLL / LeviLamina 模组管理")
+                    }
 
                     Spacer(Modifier.height(16.dp))
                     Text(if (isEn) "Export / Backup" else "导出 / 备份", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold))

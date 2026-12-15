@@ -351,7 +351,7 @@ object MultiplayerManager {
         withContext(Dispatchers.IO) {
             try {
                 val exe = currentExe ?: throw IOException("可执行文件路径为空")
-                val portFile = Files.createTempFile("hmcl-terracotta-", ".tmp")
+                val portFile = Files.createTempFile("md3l-terracotta-", ".tmp")
 
                 val pb = ProcessBuilder(exe.toString(), "--hmcl", portFile.toString())
                 pb.directory(terracottaDir.toFile())

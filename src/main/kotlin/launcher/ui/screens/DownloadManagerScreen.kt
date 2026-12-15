@@ -22,8 +22,8 @@ import launcher.ui.layout.Navigator
 @Composable
 fun DownloadManagerScreen() {
     val tasks by DownloadHub.tasks.collectAsState()
-    val running = tasks.filter { it.status == DownloadHub.TaskStatus.Running }
-    val finished = tasks.filter { it.status != DownloadHub.TaskStatus.Running }
+    val running = tasks.filter { it.status == DownloadHub.TaskStatus.Running || it.status == DownloadHub.TaskStatus.Paused }
+    val finished = tasks.filter { it.status == DownloadHub.TaskStatus.Done || it.status == DownloadHub.TaskStatus.Error }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // 标题栏
@@ -79,7 +79,7 @@ fun DownloadManagerScreen() {
                 if (running.isNotEmpty()) {
                     item {
                         Text(
-                            "进行中",
+                            "进行中 / 已暂停",
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(start = 4.dp, bottom = 2.dp),
@@ -179,8 +179,23 @@ private fun TaskCard(task: DownloadHub.HubTask) {
                 }
 
                 if (isRunning || isPaused) {
+                    if (DownloadHub.hasPauseResume(task.id)) {
+                        IconButton(
+                            onClick = {
+                                if (isPaused) DownloadHub.resume(task.id) else DownloadHub.pause(task.id)
+                            },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                if (isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                                contentDescription = if (isPaused) "继续" else "暂停",
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
                     IconButton(onClick = { DownloadHub.close(task.id) }, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Filled.Close, contentDescription = "关闭", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
+                        Icon(Icons.Filled.Close, contentDescription = "取消并删除", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
                     }
                 } else if (isDone) {
                     Row(verticalAlignment = Alignment.CenterVertically) {

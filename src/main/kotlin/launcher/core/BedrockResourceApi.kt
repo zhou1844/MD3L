@@ -32,6 +32,10 @@ import java.net.URLEncoder
  */
 object BedrockResourceApi {
     private const val CF_PROXY = "http://api.curse.tools/v1"
+    private val CF_PROXIES = listOf(
+        "https://mod.mcimirror.top/curseforge/v1",
+        "http://api.curse.tools/v1",
+    )
     private const val GAME_ID = 78022
 
     // CurseForge Bedrock classId 映射
@@ -39,6 +43,7 @@ object BedrockResourceApi {
     const val CLASS_TEXTURE_PACKS = 6929
     const val CLASS_MAPS = 6913
     const val CLASS_SKINS = 6925
+    const val CLASS_SCRIPTS = 6940
 
     private val client = HttpClient(CIO) {
         engine { requestTimeout = 25_000 }
@@ -60,21 +65,25 @@ object BedrockResourceApi {
         val actualQuery = if (query.isNotBlank() && containsChinese(query)) {
             translateToEnglish(query) ?: query
         } else query
-        runCatching {
-            val resp = client.get("$CF_PROXY/mods/search") {
-                parameter("gameId", GAME_ID)
-                parameter("classId", classId)
-                parameter("pageSize", limit)
-                parameter("index", index)
-                parameter("sortField", 2) // 2=Popularity
-                parameter("sortOrder", "desc")
-                if (actualQuery.isNotBlank()) parameter("searchFilter", actualQuery)
-                if (gameVersion.isNotBlank()) parameter("gameVersion", gameVersion)
-                header("Accept", "application/json")
-                header("User-Agent", "MD3L-Launcher/1.3")
-            }
-            parseCfMods(resp.bodyAsText(), contentType)
-        }.getOrDefault(emptyList())
+        for (proxy in CF_PROXIES) {
+            val found = runCatching {
+                val resp = client.get("$proxy/mods/search") {
+                    parameter("gameId", GAME_ID)
+                    parameter("classId", classId)
+                    parameter("pageSize", limit)
+                    parameter("index", index)
+                    parameter("sortField", 2) // 2=Popularity
+                    parameter("sortOrder", "desc")
+                    if (actualQuery.isNotBlank()) parameter("searchFilter", actualQuery)
+                    if (gameVersion.isNotBlank()) parameter("gameVersion", gameVersion)
+                    header("Accept", "application/json")
+                    header("User-Agent", "MD3L-Launcher/1.3")
+                }
+                parseCfMods(resp.bodyAsText(), contentType)
+            }.getOrNull()
+            if (!found.isNullOrEmpty()) return@withContext found
+        }
+        emptyList()
     }
 
     /**
@@ -118,39 +127,43 @@ object BedrockResourceApi {
 
     // 获取单个 mod 的文件列表 
     suspend fun getModFiles(modId: Int): List<CfBedrockFile> = withContext(Dispatchers.IO) {
-        runCatching {
-            val resp = client.get("$CF_PROXY/mods/$modId/files") {
-                parameter("pageSize", 50)
-                parameter("index", 0)
-                header("Accept", "application/json")
-                header("User-Agent", "MD3L-Launcher/1.3")
-            }
-            val body = resp.bodyAsText()
-            println("[DEBUG] getModFiles($modId) response: ${body.take(500)}")
-            parseCfFiles(body)
-        }.onFailure { e ->
-            println("[ERROR] getModFiles($modId) failed: ${e.message}")
-            e.printStackTrace()
-        }.getOrDefault(emptyList())
+        for (proxy in CF_PROXIES) {
+            val found = runCatching {
+                val resp = client.get("$proxy/mods/$modId/files") {
+                    parameter("pageSize", 50)
+                    parameter("index", 0)
+                    header("Accept", "application/json")
+                    header("User-Agent", "MD3L-Launcher/1.3")
+                }
+                parseCfFiles(resp.bodyAsText())
+            }.getOrNull()
+            if (!found.isNullOrEmpty()) return@withContext found
+        }
+        emptyList()
     }
 
     // 获取单个 mod 详情 
     suspend fun getMod(modId: Int): CfBedrockProject? = withContext(Dispatchers.IO) {
-        runCatching {
-            val resp = client.get("$CF_PROXY/mods/$modId") {
-                header("Accept", "application/json")
-                header("User-Agent", "MD3L-Launcher/1.3")
-            }
-            val data = json.parseToJsonElement(resp.bodyAsText()).jsonObject["data"]?.jsonObject
-                ?: return@runCatching null
-            parseMod(data, "addon")
-        }.getOrNull()
+        for (proxy in CF_PROXIES) {
+            val found = runCatching {
+                val resp = client.get("$proxy/mods/$modId") {
+                    header("Accept", "application/json")
+                    header("User-Agent", "MD3L-Launcher/1.3")
+                }
+                val data = json.parseToJsonElement(resp.bodyAsText()).jsonObject["data"]?.jsonObject
+                    ?: return@runCatching null
+                parseMod(data, "addon")
+            }.getOrNull()
+            if (found != null) return@withContext found
+        }
+        null
     }
 
     private fun contentTypeToClassId(contentType: String): Int = when (contentType) {
         "texture_pack" -> CLASS_TEXTURE_PACKS
         "map" -> CLASS_MAPS
         "skin" -> CLASS_SKINS
+        "script" -> CLASS_SCRIPTS
         else -> CLASS_ADDONS // addon (default)
     }
 
@@ -202,11 +215,20 @@ object BedrockResourceApi {
     }
 
     private fun parseSingleFile(obj: kotlinx.serialization.json.JsonObject): CfBedrockFile {
+        val fileId = obj["id"]?.jsonPrimitive?.intOrNull ?: 0
+        val fileName = obj["fileName"]?.jsonPrimitive?.contentOrNull ?: ""
+        val rawUrl = obj["downloadUrl"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val resolvedUrl = if (rawUrl.isNotBlank()) rawUrl else if (fileId > 0 && fileName.isNotBlank()) {
+            val high = fileId / 1000
+            val low = fileId % 1000
+            val enc = java.net.URLEncoder.encode(fileName, Charsets.UTF_8).replace("+", "%20")
+            "https://edge.forgecdn.net/files/$high/$low/$enc"
+        } else ""
         return CfBedrockFile(
-            fileId = obj["id"]?.jsonPrimitive?.intOrNull ?: 0,
-            fileName = obj["fileName"]?.jsonPrimitive?.contentOrNull ?: "",
+            fileId = fileId,
+            fileName = fileName,
             displayName = obj["displayName"]?.jsonPrimitive?.contentOrNull ?: "",
-            downloadUrl = obj["downloadUrl"]?.jsonPrimitive?.contentOrNull ?: "",
+            downloadUrl = resolvedUrl,
             fileSize = obj["fileLength"]?.jsonPrimitive?.longOrNull ?: 0L,
             gameVersions = obj["gameVersions"]?.jsonArray
                 ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList(),
