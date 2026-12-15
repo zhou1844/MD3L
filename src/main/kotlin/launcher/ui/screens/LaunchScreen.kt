@@ -938,15 +938,6 @@ fun LaunchScreen() {
 
                         Spacer(Modifier.height(10.dp))
 
-                        LinearProgressIndicator(
-                            progress = { animatedProgress.coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth(0.72f).height(5.dp).clip(RoundedCornerShape(999.dp)),
-                            color = primaryColor,
-                            trackColor = primaryColor.copy(alpha = 0.14f),
-                        )
-
-                        Spacer(Modifier.height(8.dp))
-
                         Text(
                             if (isEn) "Launching $launchProgress%" else "正在启动 $launchProgress%",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -1422,7 +1413,7 @@ fun LaunchScreen() {
                             globalLaunching -> {
                                 CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = LocalContentColor.current)
                                 Spacer(Modifier.width(8.dp))
-                                Text(if (isEn) "Launching $launchProgress%…" else "启动中 $launchProgress%…")
+                                Text(if (isEn) "Launching…" else "启动中…")
                             }
                             gameRunning -> {
                                 Icon(Icons.Filled.SportsEsports, contentDescription = null, modifier = Modifier.size(20.dp))
